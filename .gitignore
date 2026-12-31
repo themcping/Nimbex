@@ -1,8 +1,8 @@
-# Binaries
+# Binaries (root only so cmd/nimbex/ is never ignored)
 /bin/
 /dist/
-nimbex
-nimbex.exe
+/nimbex
+/nimbex.exe
 
 # Local runtime configs & secrets
 nimbex.json
