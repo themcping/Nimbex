@@ -18,8 +18,8 @@ import (
 	"github.com/nimbex/nimbex/internal/transport"
 )
 
-// Server exposes a local HTTP/HTTPS proxy and a zero-CA /proxy?url= gateway
-// backed by the encrypted Google Apps Script transport.
+// Server exposes a local HTTP/HTTPS proxy, SOCKS5 proxy, and a zero-CA
+// /proxy?url= gateway backed by the encrypted Google Apps Script transport.
 type Server struct {
 	client    *transport.Client
 	ca        *LocalCA
@@ -80,6 +80,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			fmt.Fprintln(w, "Nimbex Serverless Apps Script Proxy")
 			fmt.Fprintln(w, "Usage:")
 			fmt.Fprintln(w, "  - Configure HTTP/HTTPS proxy to this address")
+			fmt.Fprintln(w, "  - Or use the SOCKS5 listener (default 127.0.0.1:1080)")
 			fmt.Fprintln(w, "  - Or fetch directly: /proxy?url=https://api.ipify.org")
 			fmt.Fprintln(w, "  - Health & stats:    /healthz")
 			return
@@ -187,11 +188,15 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	go s.serveMITMConn(tlsConn, host)
+	go func() {
+		defer tlsConn.Close()
+		s.serveHTTPStream(tlsConn, "https", host)
+	}()
 }
 
-func (s *Server) serveMITMConn(conn net.Conn, host string) {
-	defer conn.Close()
+// serveHTTPStream reads HTTP/1.x requests from a hijacked TLS or SOCKS5 stream
+// and forwards each request through the encrypted Apps Script relay.
+func (s *Server) serveHTTPStream(conn net.Conn, scheme, defaultHost string) {
 	reader := bufio.NewReader(conn)
 
 	for {
@@ -203,10 +208,10 @@ func (s *Server) serveMITMConn(conn net.Conn, host string) {
 
 		reqHost := req.Host
 		if reqHost == "" {
-			reqHost = host
+			reqHost = defaultHost
 		}
-		targetURL := fmt.Sprintf("https://%s%s", reqHost, req.URL.RequestURI())
-		s.writeMITMResponse(conn, req, targetURL)
+		targetURL := fmt.Sprintf("%s://%s%s", scheme, reqHost, req.URL.RequestURI())
+		s.writeStreamResponse(conn, req, targetURL)
 		_ = req.Body.Close()
 
 		if req.Close {
@@ -215,7 +220,7 @@ func (s *Server) serveMITMConn(conn net.Conn, host string) {
 	}
 }
 
-func (s *Server) writeMITMResponse(conn net.Conn, req *http.Request, targetURL string) {
+func (s *Server) writeStreamResponse(conn net.Conn, req *http.Request, targetURL string) {
 	start := time.Now()
 	atomic.AddUint64(&s.reqCount, 1)
 

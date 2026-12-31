@@ -12,6 +12,7 @@ import (
 // Config holds the Nimbex CLI client configuration.
 type Config struct {
 	Listen          string   `json:"listen"`
+	SocksListen     string   `json:"socks_listen"`
 	Secret          string   `json:"secret"`
 	Endpoints       []string `json:"endpoints"`
 	TimeoutSec      int      `json:"timeout_sec"`
@@ -28,6 +29,7 @@ type Config struct {
 func Default(secret string) *Config {
 	return &Config{
 		Listen:          "127.0.0.1:8080",
+		SocksListen:     "127.0.0.1:1080",
 		Secret:          secret,
 		Endpoints:       []string{"https://script.google.com/macros/s/REPLACE_WITH_DEPLOYMENT_ID/exec"},
 		TimeoutSec:      30,
@@ -76,6 +78,7 @@ func (c *Config) Save(path string) error {
 func (c *Config) normalize() {
 	c.Secret = strings.TrimSpace(c.Secret)
 	c.Listen = strings.TrimSpace(c.Listen)
+	c.SocksListen = strings.TrimSpace(c.SocksListen)
 	c.EdgeIP = strings.TrimSpace(c.EdgeIP)
 	if c.Listen == "" {
 		c.Listen = "127.0.0.1:8080"

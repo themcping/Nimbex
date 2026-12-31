@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -75,7 +76,7 @@ Usage:
 
 Commands:
   init      Generate a new nimbex.json config with a random 256-bit secret
-  up        Start the local HTTP/HTTPS proxy & /proxy?url= gateway
+  up        Start local SOCKS5 (127.0.0.1:1080) + HTTP/HTTPS (127.0.0.1:8080) proxies
   fetch     Fetch a single URL directly through Apps Script (zero CA required)
   ping      Test connectivity, latency, and auth against all configured endpoints
   scan      Scan Google Global Frontend Edge IPs for lowest TLS latency
@@ -124,10 +125,11 @@ func cmdInit(args []string) error {
 func cmdUp(args []string) error {
 	fs := flag.NewFlagSet("up", flag.ExitOnError)
 	cfgPath := fs.String("c", "nimbex.json", "Path to config file")
-	listen := fs.String("listen", "", "Override listen address (e.g. 127.0.0.1:8080)")
+	listen := fs.String("listen", "", "Override HTTP proxy listen address (e.g. 127.0.0.1:8080)")
+	socks := fs.String("socks", "", "Override SOCKS5 proxy listen address (e.g. 127.0.0.1:1080, 'off' to disable)")
 	edgeIP := fs.String("edge-ip", "", "Pin Google Edge IP for script.google.com")
 	tlsFrag := fs.Bool("tls-fragment", false, "Enable TLS ClientHello fragmentation")
-	noMITM := fs.Bool("no-mitm", false, "Disable local CA HTTPS CONNECT proxying")
+	noMITM := fs.Bool("no-mitm", false, "Disable local CA HTTPS proxying")
 	skipPing := fs.Bool("skip-ping", false, "Skip startup endpoint health check")
 	verbose := fs.Bool("v", true, "Log proxied requests")
 	_ = fs.Parse(args)
@@ -138,6 +140,13 @@ func cmdUp(args []string) error {
 	}
 	if *listen != "" {
 		cfg.Listen = *listen
+	}
+	if *socks != "" {
+		if strings.EqualFold(*socks, "off") || strings.EqualFold(*socks, "none") {
+			cfg.SocksListen = ""
+		} else {
+			cfg.SocksListen = *socks
+		}
 	}
 	if *edgeIP != "" {
 		cfg.EdgeIP = *edgeIP
@@ -182,7 +191,7 @@ func cmdUp(args []string) error {
 			return fmt.Errorf("init local CA: %w", err)
 		}
 		log.Printf("HTTPS proxy CA ready: %s", localCA.CertPath)
-		log.Println("  (Trust this CA in your browser/OS or pass --cacert to curl for HTTPS proxy mode)")
+		log.Println("  (Trust this CA in your browser/OS or pass --cacert to curl for HTTPS proxy/SOCKS5)")
 	}
 
 	srv := proxy.NewServer(client, localCA, cfg.MITMHTTPS, cfg.MaxBodyMB, *verbose)
@@ -192,11 +201,26 @@ func cmdUp(args []string) error {
 		ReadHeaderTimeout: 15 * time.Second,
 	}
 
-	errCh := make(chan error, 1)
+	errCh := make(chan error, 2)
+
+	var socksLn net.Listener
+	if cfg.SocksListen != "" {
+		socksLn, err = net.Listen("tcp", cfg.SocksListen)
+		if err != nil {
+			return fmt.Errorf("listen socks5 %s: %w", cfg.SocksListen, err)
+		}
+		go func() {
+			log.Printf("SOCKS5 proxy listening on socks5h://%s (HTTP & HTTPS)", cfg.SocksListen)
+			if err := srv.ServeSOCKS5(socksLn); err != nil {
+				errCh <- err
+			}
+		}()
+	}
+
 	go func() {
-		log.Printf("Nimbex listening on http://%s (endpoints=%d, edge_ip=%q, tls_fragment=%v)",
+		log.Printf("HTTP proxy listening on   http://%s (endpoints=%d, edge_ip=%q, tls_fragment=%v)",
 			cfg.Listen, len(cfg.Endpoints), cfg.EdgeIP, cfg.TLSFragment)
-		log.Printf("Zero-CA gateway: http://%s/proxy?url=https://api.ipify.org", cfg.Listen)
+		log.Printf("Zero-CA gateway:          http://%s/proxy?url=https://api.ipify.org", cfg.Listen)
 		if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			errCh <- err
 		}
@@ -207,9 +231,15 @@ func cmdUp(args []string) error {
 
 	select {
 	case err := <-errCh:
+		if socksLn != nil {
+			_ = socksLn.Close()
+		}
 		return err
 	case sig := <-sigCh:
 		log.Printf("Received %s, shutting down...", sig)
+		if socksLn != nil {
+			_ = socksLn.Close()
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		return httpServer.Shutdown(ctx)
@@ -399,7 +429,8 @@ func cmdCA(args []string) error {
 	}
 	fmt.Printf("Root CA certificate: %s\n", ca.CertPath)
 	fmt.Printf("Root CA private key: %s\n", ca.KeyPath)
-	fmt.Println("\nTest with curl:")
+	fmt.Println("\nTest with curl (SOCKS5 or HTTP):")
+	fmt.Printf("  curl --socks5-hostname 127.0.0.1:1080 --cacert %q https://api.ipify.org\n", ca.CertPath)
 	fmt.Printf("  curl -x http://127.0.0.1:8080 --cacert %q https://api.ipify.org\n", ca.CertPath)
 	return nil
 }
