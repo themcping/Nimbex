@@ -1,0 +1,18 @@
+# Binaries
+/bin/
+/dist/
+nimbex
+nimbex.exe
+
+# Local runtime configs & secrets
+nimbex.json
+*.local.json
+ca.pem
+ca-key.pem
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
