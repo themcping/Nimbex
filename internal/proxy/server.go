@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/base64"
@@ -139,7 +140,9 @@ func (s *Server) forwardRequest(w http.ResponseWriter, r *http.Request, targetUR
 		status = http.StatusOK
 	}
 	w.WriteHeader(status)
-	_, _ = w.Write(respBody)
+	if status != http.StatusNoContent && status != http.StatusNotModified && r.Method != http.MethodHead {
+		_, _ = w.Write(respBody)
+	}
 
 	if s.verbose {
 		log.Printf("[%d] %s %s (%d B, %s)", status, r.Method, targetURL, len(respBody), time.Since(start).Round(time.Millisecond))
@@ -252,6 +255,7 @@ func (s *Server) writeStreamResponse(conn net.Conn, req *http.Request, targetURL
 			StatusCode:    http.StatusBadGateway,
 			ProtoMajor:    1,
 			ProtoMinor:    1,
+			Request:       req,
 			Header:        make(http.Header),
 			Body:          io.NopCloser(strings.NewReader(errBody)),
 			ContentLength: int64(len(errBody)),
@@ -275,13 +279,24 @@ func (s *Server) writeStreamResponse(conn net.Conn, req *http.Request, targetURL
 		status = http.StatusOK
 	}
 
+	var bodyReader io.ReadCloser
+	var contentLen int64
+	if status == http.StatusNoContent || status == http.StatusNotModified || req.Method == http.MethodHead {
+		bodyReader = http.NoBody
+		contentLen = 0
+	} else {
+		bodyReader = io.NopCloser(bytes.NewReader(respBody))
+		contentLen = int64(len(respBody))
+	}
+
 	resp := &http.Response{
 		StatusCode:    status,
 		ProtoMajor:    1,
 		ProtoMinor:    1,
+		Request:       req,
 		Header:        hdr,
-		Body:          io.NopCloser(strings.NewReader(string(respBody))),
-		ContentLength: int64(len(respBody)),
+		Body:          bodyReader,
+		ContentLength: contentLen,
 	}
 	_ = resp.Write(conn)
 

@@ -4,6 +4,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha1"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -12,14 +13,16 @@ import (
 	"math/big"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"time"
 )
 
 // LocalCA manages a local Root CA and dynamically signs leaf certificates for
-// HTTPS CONNECT proxying (required because Apps Script UrlFetchApp operates at
-// the HTTP/HTTPS layer rather than raw TCP passthrough).
+// HTTPS CONNECT and SOCKS5 TLS proxying (required because Apps Script
+// UrlFetchApp operates at the HTTP/HTTPS layer rather than raw TCP passthrough).
 type LocalCA struct {
 	CertPath string
 	KeyPath  string
@@ -98,6 +101,7 @@ func generateCA(certPath, keyPath string) (*LocalCA, error) {
 		return nil, err
 	}
 
+	ski := subjectKeyID(&priv.PublicKey)
 	now := time.Now()
 	tmpl := &x509.Certificate{
 		SerialNumber: serial,
@@ -107,10 +111,11 @@ func generateCA(certPath, keyPath string) (*LocalCA, error) {
 		},
 		NotBefore:             now.Add(-1 * time.Hour),
 		NotAfter:              now.AddDate(5, 0, 0),
-		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign | x509.KeyUsageDigitalSignature,
 		BasicConstraintsValid: true,
 		IsCA:                  true,
 		MaxPathLenZero:        true,
+		SubjectKeyId:          ski,
 	}
 
 	derBytes, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
@@ -173,10 +178,12 @@ func (ca *LocalCA) CertForHost(host string) (*tls.Certificate, error) {
 		Subject: pkix.Name{
 			CommonName: host,
 		},
-		NotBefore:   now.Add(-10 * time.Minute),
-		NotAfter:    now.AddDate(1, 0, 0),
-		KeyUsage:    x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
-		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		NotBefore:      now.Add(-10 * time.Minute),
+		NotAfter:       now.AddDate(0, 0, 360), // <= 397 days for Chrome/Safari compliance
+		KeyUsage:       x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKeyUsage:    []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		SubjectKeyId:   subjectKeyID(&priv.PublicKey),
+		AuthorityKeyId: ca.caCert.SubjectKeyId,
 	}
 
 	if ip := net.ParseIP(host); ip != nil {
@@ -199,6 +206,54 @@ func (ca *LocalCA) CertForHost(host string) (*tls.Certificate, error) {
 	ca.cache[host] = tlsCert
 	ca.mu.Unlock()
 	return tlsCert, nil
+}
+
+// InstallCA installs certPath into the OS trust store so browsers, curl, and
+// proxy clients (like v2rayN) trust Nimbex's local HTTPS certificates.
+func InstallCA(certPath string) (string, error) {
+	switch runtime.GOOS {
+	case "windows":
+		// -user installs into CurrentUser\Root without requiring Administrator/UAC.
+		cmd := exec.Command("certutil", "-user", "-addstore", "-f", "Root", certPath)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			return string(out), fmt.Errorf("certutil install failed: %w (%s)", err, string(out))
+		}
+		return string(out), nil
+	case "darwin":
+		cmd := exec.Command("security", "add-trusted-cert", "-d", "-r", "trustRoot", "-k", filepath.Join(os.Getenv("HOME"), "Library/Keychains/login.keychain-db"), certPath)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			return string(out), fmt.Errorf("macOS keychain install failed: %w (%s)", err, string(out))
+		}
+		return string(out), nil
+	default:
+		return "", fmt.Errorf("automatic CA install on %s requires root; run:\n  sudo cp %q /usr/local/share/ca-certificates/nimbex-ca.crt && sudo update-ca-certificates", runtime.GOOS, certPath)
+	}
+}
+
+// UninstallCA removes the Nimbex Local Proxy Root CA from the OS trust store.
+func UninstallCA() (string, error) {
+	switch runtime.GOOS {
+	case "windows":
+		cmd := exec.Command("certutil", "-user", "-delstore", "Root", "Nimbex Local Proxy Root CA")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			return string(out), fmt.Errorf("certutil uninstall failed: %w (%s)", err, string(out))
+		}
+		return string(out), nil
+	default:
+		return "", fmt.Errorf("remove the Nimbex Local Proxy Root CA manually from your OS certificate store on %s", runtime.GOOS)
+	}
+}
+
+func subjectKeyID(pub *ecdsa.PublicKey) []byte {
+	der, err := x509.MarshalPKIXPublicKey(pub)
+	if err != nil {
+		return nil
+	}
+	sum := sha1.Sum(der)
+	return sum[:]
 }
 
 func randomSerial() (*big.Int, error) {

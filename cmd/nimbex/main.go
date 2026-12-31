@@ -80,7 +80,7 @@ Commands:
   fetch     Fetch a single URL directly through Apps Script (zero CA required)
   ping      Test connectivity, latency, and auth against all configured endpoints
   scan      Scan Google Global Frontend Edge IPs for lowest TLS latency
-  ca        Generate or locate the local Root CA for transparent HTTPS proxying
+  ca        Manage local Root CA ('ca', 'ca install', 'ca uninstall') for HTTPS/SOCKS5
   version   Print version and build metadata
 
 Run 'nimbex <command> -h' for command-specific flags.`)
@@ -117,7 +117,7 @@ func cmdInit(args []string) error {
 	fmt.Println("Next steps:")
 	fmt.Println("  1. Deploy server/Code.gs as a Google Apps Script Web App (Execute as: Me, Access: Anyone).")
 	fmt.Printf("  2. Put the deployed https://script.google.com/macros/s/.../exec URL into %s.\n", *outPath)
-	fmt.Printf("  3. Run: nimbex ping -c %s\n", *outPath)
+	fmt.Println("  3. Run once to trust HTTPS/SOCKS5 cert: nimbex ca install")
 	fmt.Printf("  4. Run: nimbex up -c %s\n", *outPath)
 	return nil
 }
@@ -130,6 +130,7 @@ func cmdUp(args []string) error {
 	edgeIP := fs.String("edge-ip", "", "Pin Google Edge IP for script.google.com")
 	tlsFrag := fs.Bool("tls-fragment", false, "Enable TLS ClientHello fragmentation")
 	noMITM := fs.Bool("no-mitm", false, "Disable local CA HTTPS proxying")
+	installCA := fs.Bool("install-ca", false, "Install local Root CA into OS trust store on startup")
 	skipPing := fs.Bool("skip-ping", false, "Skip startup endpoint health check")
 	verbose := fs.Bool("v", true, "Log proxied requests")
 	_ = fs.Parse(args)
@@ -190,8 +191,15 @@ func cmdUp(args []string) error {
 		if err != nil {
 			return fmt.Errorf("init local CA: %w", err)
 		}
+		if *installCA {
+			if _, err := proxy.InstallCA(localCA.CertPath); err != nil {
+				log.Printf("WARNING: CA install failed: %v", err)
+			} else {
+				log.Printf("Local Root CA installed into OS trust store!")
+			}
+		}
 		log.Printf("HTTPS proxy CA ready: %s", localCA.CertPath)
-		log.Println("  (Trust this CA in your browser/OS or pass --cacert to curl for HTTPS proxy/SOCKS5)")
+		log.Println("  (First time? Run `nimbex ca install` so browsers & v2rayN trust HTTPS over SOCKS5/HTTP)")
 	}
 
 	srv := proxy.NewServer(client, localCA, cfg.MITMHTTPS, cfg.MaxBodyMB, *verbose)
@@ -412,6 +420,12 @@ func cmdScan(args []string) error {
 }
 
 func cmdCA(args []string) error {
+	sub := ""
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		sub = strings.ToLower(args[0])
+		args = args[1:]
+	}
+
 	fs := flag.NewFlagSet("ca", flag.ExitOnError)
 	dir := fs.String("dir", "", "Directory to store/load Root CA (defaults to user config dir)")
 	_ = fs.Parse(args)
@@ -427,12 +441,37 @@ func cmdCA(args []string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("Root CA certificate: %s\n", ca.CertPath)
-	fmt.Printf("Root CA private key: %s\n", ca.KeyPath)
-	fmt.Println("\nTest with curl (SOCKS5 or HTTP):")
-	fmt.Printf("  curl --socks5-hostname 127.0.0.1:1080 --cacert %q https://api.ipify.org\n", ca.CertPath)
-	fmt.Printf("  curl -x http://127.0.0.1:8080 --cacert %q https://api.ipify.org\n", ca.CertPath)
-	return nil
+
+	switch sub {
+	case "install":
+		out, err := proxy.InstallCA(ca.CertPath)
+		if err != nil {
+			return err
+		}
+		fmt.Println("Installed Nimbex Local Proxy Root CA into your OS trust store.")
+		if strings.TrimSpace(out) != "" {
+			fmt.Println(strings.TrimSpace(out))
+		}
+		fmt.Println("\nRestart your browser / v2rayN, then test:")
+		fmt.Println("  curl --socks5-hostname 127.0.0.1:1080 https://api.ipify.org")
+		return nil
+	case "uninstall":
+		out, err := proxy.UninstallCA()
+		if err != nil {
+			return err
+		}
+		fmt.Println("Removed Nimbex Local Proxy Root CA from your OS trust store.")
+		if strings.TrimSpace(out) != "" {
+			fmt.Println(strings.TrimSpace(out))
+		}
+		return nil
+	default:
+		fmt.Printf("Root CA certificate: %s\n", ca.CertPath)
+		fmt.Printf("Root CA private key: %s\n", ca.KeyPath)
+		fmt.Println("\nInstall into OS trust store (fixes 'unknown certificate' in browsers & v2rayN):")
+		fmt.Println("  nimbex ca install")
+		return nil
+	}
 }
 
 func buildClient(cfg *config.Config) (*transport.Client, error) {
