@@ -49,6 +49,9 @@ type Client struct {
 	lastTuneUnix     int64
 	lastPingMs       int64
 	onLog            func(string)
+	batcher          *requestBatcher
+	batchDisabled    int32
+	batchSaved       uint64
 }
 
 // NewClient constructs a pooled Apps Script transport client.
@@ -75,7 +78,7 @@ func NewClient(secretHex string, endpoints []string, timeout time.Duration, maxB
 		}
 	}
 
-	return &Client{
+	c := &Client{
 		cipher:  cipher,
 		maxBody: int64(maxBodyMB) * 1024 * 1024,
 		timeout: timeout,
@@ -86,7 +89,9 @@ func NewClient(secretHex string, endpoints []string, timeout time.Duration, maxB
 		dialOpts:  dialOpts,
 		endpoints: eps,
 		autoMode:  true,
-	}, nil
+	}
+	c.batcher = newRequestBatcher(c)
+	return c, nil
 }
 
 // SetAutoMode enables or disables background self-healing AutoTune on repeated failures.
@@ -152,6 +157,36 @@ func (c *Client) LastPingLatency() time.Duration {
 		return 0
 	}
 	return time.Duration(ms) * time.Millisecond
+}
+
+
+// SetEndpoints replaces the active Apps Script endpoint pool live.
+func (c *Client) SetEndpoints(urls []string) {
+	if len(urls) == 0 {
+		return
+	}
+	eps := make([]*endpointState, len(urls))
+	for i, u := range urls {
+		eps[i] = &endpointState{
+			url: u,
+			sem: make(chan struct{}, maxConcurrentPerEndpoint),
+		}
+	}
+	c.mu.Lock()
+	c.endpoints = eps
+	c.mu.Unlock()
+}
+
+// SetTimeout updates the HTTP timeout and rebuilds the active transport live.
+func (c *Client) SetTimeout(d time.Duration) {
+	if d < 5*time.Second {
+		return
+	}
+	c.transportMu.Lock()
+	c.timeout = d
+	opts := c.dialOpts
+	c.transportMu.Unlock()
+	c.SetDialOptions(opts)
 }
 
 // EndpointCount returns the number of configured Apps Script deployments.
@@ -370,7 +405,7 @@ func isNetworkLevelFailure(err error) bool {
 	}
 	msg := strings.ToLower(err.Error())
 	// Ignore upstream target errors returned cleanly by the Apps Script relay itself.
-	if strings.Contains(msg, "relay error:") || strings.Contains(msg, "context canceled") {
+	if strings.Contains(msg, "relay error:") || strings.Contains(msg, "context canceled") || strings.Contains(msg, "context deadline exceeded") {
 		return false
 	}
 	return strings.Contains(msg, "post to apps script") ||

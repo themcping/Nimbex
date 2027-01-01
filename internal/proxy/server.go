@@ -34,7 +34,11 @@ type Server struct {
 	cacheHits  uint64
 	errCount   uint64
 	bytesIn    uint64
-	bytesOut   uint64
+	bytesOut     uint64
+	directCount  uint64
+	bypassOn     int32
+	bypassMu     sync.RWMutex
+	bypassPatterns []string
 
 	logMu sync.RWMutex
 	logFn func(level, msg string)
@@ -51,7 +55,9 @@ func NewServer(client *transport.Client, ca *LocalCA, mitmHTTPS bool, maxBodyMB 
 		cache:     newResponseCache(),
 		mitmHTTPS: mitmHTTPS,
 		maxBody:   int64(maxBodyMB) * 1024 * 1024,
-		verbose:   verbose,
+		verbose:        verbose,
+		bypassOn:       1,
+		bypassPatterns: append([]string(nil), DefaultBypassPatterns...),
 	}
 }
 
@@ -62,7 +68,9 @@ type StatsSnapshot struct {
 	CacheHits uint64
 	Errors    uint64
 	BytesIn   uint64
-	BytesOut  uint64
+	BytesOut    uint64
+	DirectCount uint64
+	BatchSaved  uint64
 }
 
 // Stats returns a point-in-time snapshot of traffic counters.
@@ -72,8 +80,60 @@ func (s *Server) Stats() StatsSnapshot {
 		CacheHits: atomic.LoadUint64(&s.cacheHits),
 		Errors:    atomic.LoadUint64(&s.errCount),
 		BytesIn:   atomic.LoadUint64(&s.bytesIn),
-		BytesOut:  atomic.LoadUint64(&s.bytesOut),
+		BytesOut:    atomic.LoadUint64(&s.bytesOut),
+		DirectCount: atomic.LoadUint64(&s.directCount),
+		BatchSaved:  s.client.BatchSaved(),
 	}
+}
+
+
+// SetBypassPatterns configures domains that bypass Apps Script directly.
+func (s *Server) SetBypassPatterns(patterns []string) {
+	s.bypassMu.Lock()
+	s.bypassPatterns = append([]string(nil), patterns...)
+	s.bypassMu.Unlock()
+}
+
+// ToggleBypass toggles direct split-tunneling on or off and returns the new state.
+func (s *Server) ToggleBypass() bool {
+	if atomic.LoadInt32(&s.bypassOn) == 1 {
+		atomic.StoreInt32(&s.bypassOn, 0)
+		return false
+	}
+	atomic.StoreInt32(&s.bypassOn, 1)
+	return true
+}
+
+
+// SetBypassEnabled explicitly enables or disables direct split-tunneling.
+func (s *Server) SetBypassEnabled(on bool) {
+	if on {
+		atomic.StoreInt32(&s.bypassOn, 1)
+	} else {
+		atomic.StoreInt32(&s.bypassOn, 0)
+	}
+}
+
+// BypassPatterns returns a copy of the active direct bypass domain patterns.
+func (s *Server) BypassPatterns() []string {
+	s.bypassMu.RLock()
+	defer s.bypassMu.RUnlock()
+	return append([]string(nil), s.bypassPatterns...)
+}
+
+// BypassEnabled reports whether direct split-tunneling is enabled.
+func (s *Server) BypassEnabled() bool {
+	return atomic.LoadInt32(&s.bypassOn) == 1
+}
+
+func (s *Server) shouldBypass(host string) bool {
+	if atomic.LoadInt32(&s.bypassOn) == 0 {
+		return false
+	}
+	s.bypassMu.RLock()
+	pats := s.bypassPatterns
+	s.bypassMu.RUnlock()
+	return ShouldBypass(host, pats)
 }
 
 // ClearCache purges all entries from the local in-memory asset cache.
@@ -205,7 +265,7 @@ func (s *Server) forwardRequest(w http.ResponseWriter, r *http.Request, targetUR
 		TS:      time.Now().Unix(),
 	}
 
-	relayResp, err := s.client.Do(r.Context(), relayReq)
+	relayResp, err := s.client.DoBatched(r.Context(), relayReq)
 	if err != nil {
 		atomic.AddUint64(&s.errCount, 1)
 		s.logf("ERR", "%s %s -> %v", r.Method, targetURL, err)
@@ -264,6 +324,15 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 	}
 
 	connectHost := r.Host
+	if s.shouldBypass(connectHost) {
+		atomic.AddUint64(&s.directCount, 1)
+		s.logf("DIR", "DIRECT %s", connectHost)
+		go func() {
+			defer clientConn.Close()
+			_ = tunnelDirect(clientConn, connectHost)
+		}()
+		return
+	}
 	tlsConn := tls.Server(clientConn, &tls.Config{
 		MinVersion: tls.VersionTLS12,
 		NextProtos: []string{"http/1.1"},
@@ -413,7 +482,7 @@ func (s *Server) writeStreamResponse(conn net.Conn, req *http.Request, targetURL
 	ctx, cancel := context.WithTimeout(context.Background(), 75*time.Second)
 	defer cancel()
 
-	relayResp, err := s.client.Do(ctx, &protocol.RelayRequest{
+	relayResp, err := s.client.DoBatched(ctx, &protocol.RelayRequest{
 		Action:  "fetch",
 		Method:  req.Method,
 		URL:     targetURL,

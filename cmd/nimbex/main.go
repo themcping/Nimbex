@@ -208,6 +208,9 @@ func cmdUp(args []string) error {
 	}
 
 	srv := proxy.NewServer(client, localCA, cfg.MITMHTTPS, cfg.MaxBodyMB, *verbose)
+	if len(cfg.BypassDirect) > 0 {
+		srv.SetBypassPatterns(cfg.BypassDirect)
+	}
 	httpServer := &http.Server{
 		Addr:              cfg.Listen,
 		Handler:           srv,
@@ -250,10 +253,12 @@ func cmdUp(args []string) error {
 
 	if useTUI {
 		edges := transport.EmbeddedEdges()
-		embeddedInfo := fmt.Sprintf("%d SNI/%d IP", len(edges.SNIs), len(edges.EdgeIPs))
-
 		var dash *tui.Dashboard
 		caStatusRef := caStatus
+		caPath := ""
+		if localCA != nil {
+			caPath = localCA.CertPath
+		}
 
 		runAutoTune := func() {
 			dash.AddLog("AUTO", "Running automatic Edge IP / SNI / Fragment tune...")
@@ -288,13 +293,68 @@ func cmdUp(args []string) error {
 					SocksAddr:    cfg.SocksListen,
 					HTTPAddr:     cfg.Listen,
 					CAStatus:     caStatusRef,
+					CAPath:       caPath,
 					Requests:     st.Requests,
 					CacheHits:    st.CacheHits,
 					Errors:       st.Errors,
 					BytesIn:      st.BytesIn,
 					BytesOut:     st.BytesOut,
-					EmbeddedInfo: embeddedInfo,
+					DirectCount:  st.DirectCount,
+					BatchSaved:   st.BatchSaved,
+					BypassOn:     srv.BypassEnabled(),
+					EmbeddedSNIs: edges.SNIs,
+					EmbeddedIPs:  edges.EdgeIPs,
+					Settings: tui.EditableSettings{
+						Theme:           cfg.Theme,
+						AutoMode:        cfg.AutoMode,
+						TLSFragment:     opts.TLSFragment,
+						FragmentBytes:   opts.FragmentBytes,
+						FragmentDelayMs: opts.FragmentDelayMs,
+						EdgeIP:          opts.EdgeIP,
+						SNI:             opts.SNI,
+						BypassOn:        srv.BypassEnabled(),
+						BypassDomains:   srv.BypassPatterns(),
+						TimeoutSec:      cfg.TimeoutSec,
+						MaxBodyMB:       cfg.MaxBodyMB,
+						SocksListen:     cfg.SocksListen,
+						HTTPListen:      cfg.Listen,
+						Endpoints:       append([]string(nil), cfg.Endpoints...),
+					},
 				}
+			},
+			ApplySettings: func(es tui.EditableSettings, saveToDisk bool) error {
+				cfg.Theme = es.Theme
+				cfg.AutoMode = es.AutoMode
+				cfg.TLSFragment = es.TLSFragment
+				cfg.FragmentBytes = es.FragmentBytes
+				cfg.FragmentDelayMs = es.FragmentDelayMs
+				cfg.EdgeIP = es.EdgeIP
+				cfg.SNI = es.SNI
+				cfg.BypassDirect = append([]string(nil), es.BypassDomains...)
+				cfg.TimeoutSec = es.TimeoutSec
+				cfg.MaxBodyMB = es.MaxBodyMB
+				cfg.SocksListen = es.SocksListen
+				cfg.Listen = es.HTTPListen
+				if len(es.Endpoints) > 0 {
+					cfg.Endpoints = append([]string(nil), es.Endpoints...)
+					client.SetEndpoints(cfg.Endpoints)
+				}
+				client.SetAutoMode(cfg.AutoMode)
+				client.SetTimeout(time.Duration(cfg.TimeoutSec) * time.Second)
+				client.SetDialOptions(transport.DialOptions{
+					EdgeIP:          cfg.EdgeIP,
+					SNI:             cfg.SNI,
+					TLSFragment:     cfg.TLSFragment,
+					FragmentBytes:   cfg.FragmentBytes,
+					FragmentDelayMs: cfg.FragmentDelayMs,
+					DialTimeout:     12 * time.Second,
+				})
+				srv.SetBypassPatterns(cfg.BypassDirect)
+				srv.SetBypassEnabled(es.BypassOn)
+				if saveToDisk {
+					return cfg.Save(*cfgPath)
+				}
+				return nil
 			},
 			OnAutoScan: runAutoTune,
 			OnToggleFrag: func() {
@@ -335,6 +395,14 @@ func cmdUp(args []string) error {
 				} else {
 					caStatusRef = "Installed in OS trust store"
 					dash.AddLog("OK", "Local Root CA installed! Restart browser/v2rayN if open.")
+				}
+			},
+			OnToggleBypass: func() {
+				on := srv.ToggleBypass()
+				if on {
+					dash.AddLog("INFO", "Direct bypass (.ir & LAN) -> ON")
+				} else {
+					dash.AddLog("INFO", "Direct bypass (.ir & LAN) -> OFF")
 				}
 			},
 			OnClearCache: func() {

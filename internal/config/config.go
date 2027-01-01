@@ -25,6 +25,8 @@ type Config struct {
 	FragmentBytes   int      `json:"fragment_bytes"`
 	FragmentDelayMs int      `json:"fragment_delay_ms"`
 	MaxBodyMB       int      `json:"max_body_mb"`
+	BypassDirect    []string `json:"bypass_direct"`
+	Theme           string   `json:"theme,omitempty"`
 }
 
 // Default returns sensible defaults for a new Nimbex configuration.
@@ -44,6 +46,8 @@ func Default(secret string) *Config {
 		FragmentBytes:   40,
 		FragmentDelayMs: 15,
 		MaxBodyMB:       45,
+		BypassDirect:    []string{"*.ir", "*.local", "*.lan", "localhost"},
+		Theme:           "opencode",
 	}
 }
 

@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"strconv"
+	"sync/atomic"
 	"time"
 )
 
@@ -106,6 +107,15 @@ func (s *Server) handleSOCKS5Conn(conn net.Conn) {
 	targetAddr := net.JoinHostPort(targetHost, strconv.Itoa(int(targetPort)))
 
 	if err := writeSOCKS5Reply(conn, socks5RepSuccess); err != nil {
+		return
+	}
+
+	// Direct split-tunneling: bypass Apps Script for .ir and LAN/private targets (raw TCP, 0 MITM).
+	if s.shouldBypass(targetHost) {
+		_ = conn.SetDeadline(time.Time{})
+		atomic.AddUint64(&s.directCount, 1)
+		s.logf("DIR", "DIRECT %s", targetAddr)
+		_ = tunnelDirect(&prefixConn{Conn: conn, r: br}, targetAddr)
 		return
 	}
 

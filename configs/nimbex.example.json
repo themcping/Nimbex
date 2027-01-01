@@ -14,5 +14,7 @@
   "tls_fragment": false,
   "fragment_bytes": 40,
   "fragment_delay_ms": 15,
-  "max_body_mb": 45
+  "max_body_mb": 45,
+  "bypass_direct": ["*.ir", "*.local", "*.lan", "localhost"],
+  "theme": "opencode"
 }

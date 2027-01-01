@@ -11,12 +11,13 @@ import (
 
 // RelayRequest is the encrypted JSON payload sent from the CLI client to Apps Script.
 type RelayRequest struct {
-	Action     string              `json:"action"` // "ping" or "fetch"
+	Action     string              `json:"action"` // "ping", "fetch", or "batch"
 	Method     string              `json:"method,omitempty"`
 	URL        string              `json:"url,omitempty"`
 	Headers    map[string][]string `json:"headers,omitempty"`
 	BodyB64    string              `json:"body_b64,omitempty"`
 	AcceptGzip bool                `json:"accept_gzip,omitempty"`
+	Batch      []RelayRequest      `json:"batch,omitempty"`
 	TS         int64               `json:"ts"`
 }
 
@@ -29,6 +30,7 @@ type RelayResponse struct {
 	Headers  map[string][]string `json:"headers,omitempty"`
 	BodyB64  string              `json:"body_b64,omitempty"`
 	BodyGzip bool                `json:"body_gzip,omitempty"`
+	Batch    []RelayResponse     `json:"batch,omitempty"`
 	Error    string              `json:"error,omitempty"`
 	TS       int64               `json:"ts,omitempty"`
 }
