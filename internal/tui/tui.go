@@ -1357,18 +1357,15 @@ func (d *Dashboard) renderOverviewMobile(b *strings.Builder, snap Snapshot, th T
 	}
 
 	for _, ln := range summary {
-		b.WriteString(th.Border + "│" + ansiReset + padCell(ln, inner) + th.Border + "│" + ansiReset + ansiClrLine + "
-")
+		b.WriteString(th.Border + "│" + ansiReset + padCell(ln, inner) + th.Border + "│" + ansiReset + ansiClrLine + "\n")
 	}
-	b.WriteString(th.Border + "├" + strings.Repeat("─", inner) + "┤" + ansiReset + ansiClrLine + "
-")
+	b.WriteString(th.Border + "├" + strings.Repeat("─", inner) + "┤" + ansiReset + ansiClrLine + "\n")
 
 	filterLabel := "ALL"
 	if filter != "" {
 		filterLabel = filter
 	}
-	b.WriteString(th.Border + "│" + ansiReset + padCell(" "+th.Accent+ansiBold+"TRAFFIC"+ansiReset+" "+th.Muted+"["+filterLabel+"](0) ↑↓"+ansiReset, inner) + th.Border + "│" + ansiReset + ansiClrLine + "
-")
+	b.WriteString(th.Border + "│" + ansiReset + padCell(" "+th.Accent+ansiBold+"TRAFFIC"+ansiReset+" "+th.Muted+"["+filterLabel+"](0) ↑↓"+ansiReset, inner) + th.Border + "│" + ansiReset + ansiClrLine + "\n")
 
 	logRows := bodyH - len(summary) - 2
 	if logRows < 1 {
@@ -1435,18 +1432,15 @@ func (d *Dashboard) renderOverviewMobile(b *strings.Builder, snap Snapshot, th T
 		if row < len(rendered) {
 			ln = rendered[row]
 		}
-		b.WriteString(th.Border + "│" + ansiReset + padCell(ln, inner) + th.Border + "│" + ansiReset + ansiClrLine + "
-")
+		b.WriteString(th.Border + "│" + ansiReset + padCell(ln, inner) + th.Border + "│" + ansiReset + ansiClrLine + "\n")
 	}
 }
 
 func (d *Dashboard) renderSettingsMobile(b *strings.Builder, snap Snapshot, th Theme, w, bodyH, cursor int, editing bool, editBuf string) {
 	inner := w - 2
 	s := snap.Settings
-	b.WriteString(th.Border + "│" + ansiReset + padCell(" "+th.Accent+ansiBold+"SETTINGS"+ansiReset+" "+th.Muted+"↑↓ Enter:Edit [s]Save"+ansiReset, inner) + th.Border + "│" + ansiReset + ansiClrLine + "
-")
-	b.WriteString(th.Border + "├" + strings.Repeat("─", inner) + "┤" + ansiReset + ansiClrLine + "
-")
+	b.WriteString(th.Border + "│" + ansiReset + padCell(" "+th.Accent+ansiBold+"SETTINGS"+ansiReset+" "+th.Muted+"↑↓ Enter:Edit [s]Save"+ansiReset, inner) + th.Border + "│" + ansiReset + ansiClrLine + "\n")
+	b.WriteString(th.Border + "├" + strings.Repeat("─", inner) + "┤" + ansiReset + ansiClrLine + "\n")
 
 	listH := bodyH - 4
 	if listH < 1 {
@@ -1491,18 +1485,15 @@ func (d *Dashboard) renderSettingsMobile(b *strings.Builder, snap Snapshot, th T
 			}
 			ln = fmt.Sprintf(" %s%s%-15s%s %s", th.Accent+prefix+ansiReset, style, truncPlain(field.label, 15), ansiReset, valStr)
 		}
-		b.WriteString(th.Border + "│" + ansiReset + padCell(ln, inner) + th.Border + "│" + ansiReset + ansiClrLine + "
-")
+		b.WriteString(th.Border + "│" + ansiReset + padCell(ln, inner) + th.Border + "│" + ansiReset + ansiClrLine + "\n")
 	}
 
-	b.WriteString(th.Border + "├" + strings.Repeat("─", inner) + "┤" + ansiReset + ansiClrLine + "
-")
+	b.WriteString(th.Border + "├" + strings.Repeat("─", inner) + "┤" + ansiReset + ansiClrLine + "\n")
 	desc := ""
 	if cursor >= 0 && cursor < len(settingsSchema) {
 		desc = settingsSchema[cursor].desc
 	}
-	b.WriteString(th.Border + "│" + ansiReset + padCell(" "+th.Muted+truncPlain(desc, inner-2)+ansiReset, inner) + th.Border + "│" + ansiReset + ansiClrLine + "
-")
+	b.WriteString(th.Border + "│" + ansiReset + padCell(" "+th.Muted+truncPlain(desc, inner-2)+ansiReset, inner) + th.Border + "│" + ansiReset + ansiClrLine + "\n")
 }
 
 func (d *Dashboard) renderPickerMobile(b *strings.Builder, snap Snapshot, th Theme, w, bodyH, col, cursor int) {
@@ -1515,10 +1506,8 @@ func (d *Dashboard) renderPickerMobile(b *strings.Builder, snap Snapshot, th The
 		items = snap.EmbeddedIPs
 		activeVal = snap.EdgeIP
 	}
-	b.WriteString(th.Border + "│" + ansiReset + padCell(hdr, inner) + th.Border + "│" + ansiReset + ansiClrLine + "
-")
-	b.WriteString(th.Border + "├" + strings.Repeat("─", inner) + "┤" + ansiReset + ansiClrLine + "
-")
+	b.WriteString(th.Border + "│" + ansiReset + padCell(hdr, inner) + th.Border + "│" + ansiReset + ansiClrLine + "\n")
+	b.WriteString(th.Border + "├" + strings.Repeat("─", inner) + "┤" + ansiReset + ansiClrLine + "\n")
 
 	listH := bodyH - 2
 	if listH < 1 {
@@ -1544,8 +1533,7 @@ func (d *Dashboard) renderPickerMobile(b *strings.Builder, snap Snapshot, th The
 				ln = " " + mark + th.Text + truncPlain(val, inner-5) + ansiReset
 			}
 		}
-		b.WriteString(th.Border + "│" + ansiReset + padCell(ln, inner) + th.Border + "│" + ansiReset + ansiClrLine + "
-")
+		b.WriteString(th.Border + "│" + ansiReset + padCell(ln, inner) + th.Border + "│" + ansiReset + ansiClrLine + "\n")
 	}
 }
 
@@ -1571,7 +1559,6 @@ func (d *Dashboard) renderCommandsMobile(b *strings.Builder, snap Snapshot, th T
 		if row < len(lines) {
 			ln = lines[row]
 		}
-		b.WriteString(th.Border + "│" + ansiReset + padCell(ln, inner) + th.Border + "│" + ansiReset + ansiClrLine + "
-")
+		b.WriteString(th.Border + "│" + ansiReset + padCell(ln, inner) + th.Border + "│" + ansiReset + ansiClrLine + "\n")
 	}
 }
