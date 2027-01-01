@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release version tag (e.g. v1.2.0)'
+        description: 'Release version tag (e.g. v1.3.0)'
         required: true
-        default: 'v1.2.0'
+        default: 'v1.3.0'
       create_release:
         description: 'Create GitHub Release on manual dispatch'
         type: boolean
@@ -39,7 +39,7 @@ jobs:
           go vet ./...
           go test -race -v ./...
 
-      - name: Build CLI + TUI Binaries
+      - name: Build CLI + TUI & Termux Binaries
         env:
           VERSION: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
         run: |
@@ -52,6 +52,7 @@ jobs:
           TARGETS=(
             "linux/amd64"
             "linux/arm64"
+            "linux/arm"
             "windows/amd64"
             "windows/arm64"
             "darwin/amd64"
@@ -67,9 +68,18 @@ jobs:
             fi
             OUT="dist/nimbex-${GOOS}-${GOARCH}${EXT}"
             echo "Building ${OUT}..."
-            CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" \
-              go build -trimpath -ldflags="${LDFLAGS}" -o "${OUT}" ./cmd/nimbex
+            if [ "$GOARCH" = "arm" ]; then
+              CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" GOARM=7 \
+                go build -trimpath -ldflags="${LDFLAGS}" -o "${OUT}" ./cmd/nimbex
+            else
+              CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" \
+                go build -trimpath -ldflags="${LDFLAGS}" -o "${OUT}" ./cmd/nimbex
+            fi
           done
+
+          # Convenience copies for Android Termux (pure static Linux ARM64/ARMv7 binaries with built-in Android DNS)
+          cp dist/nimbex-linux-arm64 dist/nimbex-termux-arm64
+          cp dist/nimbex-linux-arm dist/nimbex-termux-arm
 
           (cd dist && sha256sum nimbex-* > SHA256SUMS.txt)
           ls -lh dist/

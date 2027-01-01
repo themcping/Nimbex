@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"os/signal"
 	"strings"
 	"sync/atomic"
@@ -30,6 +31,7 @@ var (
 )
 
 func main() {
+	transport.InitPlatformDNS()
 	log.SetFlags(log.Ltime)
 
 	// If launched with no arguments and nimbex.json exists, open the interactive TUI directly.
@@ -134,7 +136,23 @@ func cmdInit(args []string) error {
 	return nil
 }
 
+func acquireTermuxWakeLock() func() {
+	if os.Getenv("TERMUX_VERSION") == "" && !strings.Contains(os.Getenv("PREFIX"), "com.termux") {
+		return func() {}
+	}
+	if _, err := exec.LookPath("termux-wake-lock"); err != nil {
+		return func() {}
+	}
+	_ = exec.Command("termux-wake-lock").Run()
+	return func() {
+		if _, err := exec.LookPath("termux-wake-unlock"); err == nil {
+			_ = exec.Command("termux-wake-unlock").Run()
+		}
+	}
+}
+
 func cmdUp(args []string) error {
+	defer acquireTermuxWakeLock()()
 	fs := flag.NewFlagSet("up", flag.ExitOnError)
 	cfgPath := fs.String("c", "nimbex.json", "Path to config file")
 	listen := fs.String("listen", "", "Override HTTP proxy listen address (e.g. 127.0.0.1:8080)")
@@ -199,8 +217,10 @@ func cmdUp(args []string) error {
 		}
 		caStatus = "Ready (" + localCA.CertPath + ")"
 		if *installCA {
-			if _, err := proxy.InstallCA(localCA.CertPath); err != nil {
+			if msg, err := proxy.InstallCA(localCA.CertPath); err != nil {
 				caStatus = "Ready (install failed: " + err.Error() + ")"
+			} else if strings.Contains(msg, "Exported CA") {
+				caStatus = "Exported (nimbex-ca.crt)"
 			} else {
 				caStatus = "Installed in OS trust store"
 			}
@@ -390,8 +410,11 @@ func cmdUp(args []string) error {
 					dash.AddLog("INFO", "Local CA is disabled (--no-mitm)")
 					return
 				}
-				if _, err := proxy.InstallCA(localCA.CertPath); err != nil {
+				if msg, err := proxy.InstallCA(localCA.CertPath); err != nil {
 					dash.AddLog("ERR", "CA install failed: "+err.Error())
+				} else if strings.Contains(msg, "Exported CA") {
+					caStatusRef = "Exported (nimbex-ca.crt)"
+					dash.AddLog("OK", msg)
 				} else {
 					caStatusRef = "Installed in OS trust store"
 					dash.AddLog("OK", "Local Root CA installed! Restart browser/v2rayN if open.")

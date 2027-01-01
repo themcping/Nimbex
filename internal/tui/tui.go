@@ -814,11 +814,11 @@ func (d *Dashboard) render() {
 	if w > 140 {
 		w = 140
 	}
-	if w < 72 {
-		w = 72
+	if w < 36 {
+		w = 36
 	}
-	if h < 22 {
-		h = 22
+	if h < 14 {
+		h = 14
 	}
 
 	d.mu.Lock()
@@ -850,8 +850,8 @@ func (d *Dashboard) render() {
 
 	// Body height = total height - top(3) - bottom(3)
 	bodyH := h - 6
-	if bodyH < 12 {
-		bodyH = 12
+	if bodyH < 8 {
+		bodyH = 8
 	}
 
 	switch tab {
@@ -887,12 +887,19 @@ func (d *Dashboard) renderTopBar(b *strings.Builder, snap Snapshot, th Theme, ta
 	}
 
 	tabNames := []string{"1 Overview", "2 Settings", "3 Edge & SNI", "4 Commands"}
+	if w < 74 {
+		tabNames = []string{"1:Home", "2:Cfg", "3:Edge", "4:Cmd"}
+	}
 	var tabsBuilder strings.Builder
 	for i, name := range tabNames {
+		pad := " "
+		if w < 48 {
+			pad = ""
+		}
 		if i == tab {
-			tabsBuilder.WriteString(th.TabActive + " " + name + " " + ansiReset)
+			tabsBuilder.WriteString(th.TabActive + pad + name + pad + ansiReset)
 		} else {
-			tabsBuilder.WriteString(th.Muted + " " + name + " " + ansiReset)
+			tabsBuilder.WriteString(th.Muted + pad + name + pad + ansiReset)
 		}
 		if i < len(tabNames)-1 {
 			tabsBuilder.WriteString(th.Border + "│" + ansiReset)
@@ -901,6 +908,10 @@ func (d *Dashboard) renderTopBar(b *strings.Builder, snap Snapshot, th Theme, ta
 
 	left := " " + th.Accent + ansiBold + "◆ NIMBEX" + ansiReset + " " + th.Muted + truncPlain(snap.Version, 8) + ansiReset + "  " + badge
 	right := th.Muted + fmt.Sprintf("Up %s  EP:%d ", uptime.String(), snap.Endpoints) + ansiReset
+	if w < 74 {
+		left = " " + th.Accent + ansiBold + "◆ NIMBEX" + ansiReset + " " + badge
+		right = th.Muted + fmt.Sprintf("%s ", uptime.String()) + ansiReset
+	}
 	gap := inner - visibleLen(left) - visibleLen(right)
 	if gap < 1 {
 		gap = 1
@@ -912,6 +923,10 @@ func (d *Dashboard) renderTopBar(b *strings.Builder, snap Snapshot, th Theme, ta
 }
 
 func (d *Dashboard) renderOverview(b *strings.Builder, snap Snapshot, th Theme, w, bodyH int, logs []LogEntry, filter string, scroll int) {
+	if w < 74 {
+		d.renderOverviewMobile(b, snap, th, w, bodyH, logs, filter, scroll)
+		return
+	}
 	sideW := 34
 	if w < 84 {
 		sideW = 30
@@ -1037,6 +1052,10 @@ func (d *Dashboard) renderOverview(b *strings.Builder, snap Snapshot, th Theme, 
 }
 
 func (d *Dashboard) renderSettings(b *strings.Builder, snap Snapshot, th Theme, w, bodyH, cursor int, editing bool, editBuf string) {
+	if w < 74 {
+		d.renderSettingsMobile(b, snap, th, w, bodyH, cursor, editing, editBuf)
+		return
+	}
 	inner := w - 2
 	s := snap.Settings
 
@@ -1092,6 +1111,10 @@ func (d *Dashboard) renderSettings(b *strings.Builder, snap Snapshot, th Theme, 
 }
 
 func (d *Dashboard) renderPicker(b *strings.Builder, snap Snapshot, th Theme, w, bodyH, col, cursor int) {
+	if w < 74 {
+		d.renderPickerMobile(b, snap, th, w, bodyH, col, cursor)
+		return
+	}
 	inner := w - 2
 	leftW := inner / 2
 	rightW := inner - leftW - 1
@@ -1159,6 +1182,10 @@ func (d *Dashboard) renderPicker(b *strings.Builder, snap Snapshot, th Theme, w,
 }
 
 func (d *Dashboard) renderCommands(b *strings.Builder, snap Snapshot, th Theme, w, bodyH int) {
+	if w < 74 {
+		d.renderCommandsMobile(b, snap, th, w, bodyH)
+		return
+	}
 	inner := w - 2
 	lines := []string{
 		" " + th.Accent + ansiBold + "OPENCODE-STYLE SLASH COMMANDS" + ansiReset + "  " + th.Muted + "(Press / or : anywhere to run)" + ansiReset,
@@ -1204,15 +1231,24 @@ func (d *Dashboard) renderBottomBar(b *strings.Builder, th Theme, tab, w int, in
 	case flashMsg != "":
 		content = " " + th.Success + ansiBold + "✓ " + flashMsg + ansiReset
 	default:
-		content = " " +
-			th.Accent + "[/]" + th.Muted + "Cmd " +
-			th.Accent + "[Tab]" + th.Muted + "Views " +
-			th.Accent + "[r]" + th.Muted + "AutoScan " +
-			th.Accent + "[f]" + th.Muted + "Frag " +
-			th.Accent + "[b]" + th.Muted + "Bypass " +
-			th.Accent + "[t]" + th.Muted + "Theme " +
-			th.Accent + "[s]" + th.Muted + "Save " +
-			th.Danger + "[q]" + th.Muted + "Quit" + ansiReset
+		if w < 74 {
+			content = " " +
+				th.Accent + "[/]" + th.Muted + "Cmd " +
+				th.Accent + "[1-4]" + th.Muted + "Tab " +
+				th.Accent + "[r]" + th.Muted + "Scan " +
+				th.Accent + "[t]" + th.Muted + "Thm " +
+				th.Danger + "[q]" + th.Muted + "Quit" + ansiReset
+		} else {
+			content = " " +
+				th.Accent + "[/]" + th.Muted + "Cmd " +
+				th.Accent + "[Tab]" + th.Muted + "Views " +
+				th.Accent + "[r]" + th.Muted + "AutoScan " +
+				th.Accent + "[f]" + th.Muted + "Frag " +
+				th.Accent + "[b]" + th.Muted + "Bypass " +
+				th.Accent + "[t]" + th.Muted + "Theme " +
+				th.Accent + "[s]" + th.Muted + "Save " +
+				th.Danger + "[q]" + th.Muted + "Quit" + ansiReset
+		}
 	}
 
 	b.WriteString(th.Border + "│" + ansiReset + padCell(content, inner) + th.Border + "│" + ansiReset + ansiClrLine + "\n")
@@ -1295,5 +1331,247 @@ func formatBytes(n uint64) string {
 		return fmt.Sprintf("%.1f KB", float64(n)/float64(kb))
 	default:
 		return fmt.Sprintf("%d B", n)
+	}
+}
+
+func (d *Dashboard) renderOverviewMobile(b *strings.Builder, snap Snapshot, th Theme, w, bodyH int, logs []LogEntry, filter string, scroll int) {
+	inner := w - 2
+	pingText := "—"
+	if snap.PingLatency > 0 {
+		pingText = snap.PingLatency.Round(time.Millisecond).String()
+	}
+	fragStr := th.Muted + "OFF" + ansiReset
+	if snap.Fragment {
+		fragStr = th.Success + "ON" + ansiReset
+	}
+	bypStr := th.Muted + "OFF" + ansiReset
+	if snap.BypassOn {
+		bypStr = th.Success + "ON" + ansiReset
+	}
+
+	summary := []string{
+		" " + th.Muted + "Mode:" + ansiReset + th.Accent + truncPlain(snap.Mode, inner-18) + ansiReset + " " + th.Muted + "Ping:" + ansiReset + th.Text + pingText + ansiReset,
+		" " + th.Muted + "SNI:" + ansiReset + th.Text + truncPlain(displayOrAuto(snap.SNI, "script.google.com"), inner-15) + ansiReset + " " + th.Muted + "Fg:" + ansiReset + fragStr,
+		" " + th.Muted + "SOCKS:" + ansiReset + th.Success + truncPlain(snap.SocksAddr, inner-18) + ansiReset + " " + th.Muted + ".ir:" + ansiReset + bypStr,
+		" " + th.Muted + "Req:" + ansiReset + th.Text + fmt.Sprintf("%d", snap.Requests) + ansiReset + " " + th.Muted + "Err:" + ansiReset + th.Danger + fmt.Sprintf("%d", snap.Errors) + ansiReset + " " + th.Muted + "Dn:" + ansiReset + th.Accent + formatBytes(snap.BytesIn) + ansiReset,
+	}
+
+	for _, ln := range summary {
+		b.WriteString(th.Border + "│" + ansiReset + padCell(ln, inner) + th.Border + "│" + ansiReset + ansiClrLine + "
+")
+	}
+	b.WriteString(th.Border + "├" + strings.Repeat("─", inner) + "┤" + ansiReset + ansiClrLine + "
+")
+
+	filterLabel := "ALL"
+	if filter != "" {
+		filterLabel = filter
+	}
+	b.WriteString(th.Border + "│" + ansiReset + padCell(" "+th.Accent+ansiBold+"TRAFFIC"+ansiReset+" "+th.Muted+"["+filterLabel+"](0) ↑↓"+ansiReset, inner) + th.Border + "│" + ansiReset + ansiClrLine + "
+")
+
+	logRows := bodyH - len(summary) - 2
+	if logRows < 1 {
+		logRows = 1
+	}
+
+	filtered := make([]LogEntry, 0, len(logs))
+	for _, entry := range logs {
+		if filter == "" || entry.Level == filter {
+			filtered = append(filtered, entry)
+		}
+	}
+
+	rendered := make([]string, 0, logRows)
+	if len(filtered) == 0 {
+		rendered = append(rendered, " "+th.Muted+"Waiting for SOCKS5/HTTP traffic..."+ansiReset)
+	} else {
+		end := len(filtered) - scroll
+		if end < logRows {
+			end = len(filtered)
+			if end > logRows {
+				end = logRows
+			}
+		}
+		if end > len(filtered) {
+			end = len(filtered)
+		}
+		start := end - logRows
+		if start < 0 {
+			start = 0
+		}
+		for _, entry := range filtered[start:end] {
+			lvlColor := th.Text
+			switch entry.Level {
+			case "OK", "DIR":
+				lvlColor = th.Success
+			case "CACHE":
+				lvlColor = th.Purple
+			case "AUTO":
+				lvlColor = th.Accent
+			case "ERR":
+				lvlColor = th.Danger
+			case "INFO":
+				lvlColor = th.Warning
+			}
+			maxTxt := inner - 12
+			if maxTxt < 8 {
+				maxTxt = 8
+			}
+			shortTime := entry.Time
+			if len(shortTime) >= 5 {
+				shortTime = shortTime[:5]
+			}
+			line := fmt.Sprintf(" %s%s%s %s%-4s%s %s%s%s",
+				th.Muted, shortTime, ansiReset,
+				lvlColor+ansiBold, truncPlain(entry.Level, 4), ansiReset,
+				th.Text, truncPlain(entry.Text, maxTxt), ansiReset)
+			rendered = append(rendered, line)
+		}
+	}
+
+	for row := 0; row < logRows; row++ {
+		ln := ""
+		if row < len(rendered) {
+			ln = rendered[row]
+		}
+		b.WriteString(th.Border + "│" + ansiReset + padCell(ln, inner) + th.Border + "│" + ansiReset + ansiClrLine + "
+")
+	}
+}
+
+func (d *Dashboard) renderSettingsMobile(b *strings.Builder, snap Snapshot, th Theme, w, bodyH, cursor int, editing bool, editBuf string) {
+	inner := w - 2
+	s := snap.Settings
+	b.WriteString(th.Border + "│" + ansiReset + padCell(" "+th.Accent+ansiBold+"SETTINGS"+ansiReset+" "+th.Muted+"↑↓ Enter:Edit [s]Save"+ansiReset, inner) + th.Border + "│" + ansiReset + ansiClrLine + "
+")
+	b.WriteString(th.Border + "├" + strings.Repeat("─", inner) + "┤" + ansiReset + ansiClrLine + "
+")
+
+	listH := bodyH - 4
+	if listH < 1 {
+		listH = 1
+	}
+	start := 0
+	if cursor >= listH {
+		start = cursor - listH + 1
+	}
+
+	labelW := 16
+	valW := inner - labelW - 4
+	if valW < 8 {
+		valW = 8
+	}
+
+	for row := 0; row < listH; row++ {
+		idx := start + row
+		ln := ""
+		if idx < len(settingsSchema) {
+			field := settingsSchema[idx]
+			valStr := settingValueString(s, field.key)
+			if editing && idx == cursor {
+				valStr = editBuf + "▌"
+			}
+			if field.isBool {
+				if valStr == "ON" {
+					valStr = th.Success + ansiBold + "ON" + ansiReset
+				} else {
+					valStr = th.Muted + "OFF" + ansiReset
+				}
+			} else if valStr == "" {
+				valStr = th.Muted + "(auto)" + ansiReset
+			} else {
+				valStr = th.Accent + truncPlain(valStr, valW) + ansiReset
+			}
+			prefix := "  "
+			style := th.Text
+			if idx == cursor {
+				prefix = "▸ "
+				style = th.RowSelect
+			}
+			ln = fmt.Sprintf(" %s%s%-15s%s %s", th.Accent+prefix+ansiReset, style, truncPlain(field.label, 15), ansiReset, valStr)
+		}
+		b.WriteString(th.Border + "│" + ansiReset + padCell(ln, inner) + th.Border + "│" + ansiReset + ansiClrLine + "
+")
+	}
+
+	b.WriteString(th.Border + "├" + strings.Repeat("─", inner) + "┤" + ansiReset + ansiClrLine + "
+")
+	desc := ""
+	if cursor >= 0 && cursor < len(settingsSchema) {
+		desc = settingsSchema[cursor].desc
+	}
+	b.WriteString(th.Border + "│" + ansiReset + padCell(" "+th.Muted+truncPlain(desc, inner-2)+ansiReset, inner) + th.Border + "│" + ansiReset + ansiClrLine + "
+")
+}
+
+func (d *Dashboard) renderPickerMobile(b *strings.Builder, snap Snapshot, th Theme, w, bodyH, col, cursor int) {
+	inner := w - 2
+	hdr := " " + th.Accent + ansiBold + "SNIs" + ansiReset + " " + th.Muted + "| IPs (Space/←→ switch)" + ansiReset
+	items := snap.EmbeddedSNIs
+	activeVal := displayOrAuto(snap.SNI, "script.google.com")
+	if col == 1 {
+		hdr = " " + th.Muted + "SNIs | " + ansiReset + th.Accent + ansiBold + "Edge IPs" + ansiReset + " " + th.Muted + "(Space/←→)" + ansiReset
+		items = snap.EmbeddedIPs
+		activeVal = snap.EdgeIP
+	}
+	b.WriteString(th.Border + "│" + ansiReset + padCell(hdr, inner) + th.Border + "│" + ansiReset + ansiClrLine + "
+")
+	b.WriteString(th.Border + "├" + strings.Repeat("─", inner) + "┤" + ansiReset + ansiClrLine + "
+")
+
+	listH := bodyH - 2
+	if listH < 1 {
+		listH = 1
+	}
+	start := 0
+	if cursor >= listH {
+		start = cursor - listH + 1
+	}
+
+	for row := 0; row < listH; row++ {
+		idx := start + row
+		ln := ""
+		if idx < len(items) {
+			val := items[idx]
+			mark := "  "
+			if strings.EqualFold(val, activeVal) {
+				mark = th.Success + "● " + ansiReset
+			}
+			if idx == cursor {
+				ln = " " + th.RowSelect + " ▸ " + truncPlain(val, inner-6) + " " + ansiReset
+			} else {
+				ln = " " + mark + th.Text + truncPlain(val, inner-5) + ansiReset
+			}
+		}
+		b.WriteString(th.Border + "│" + ansiReset + padCell(ln, inner) + th.Border + "│" + ansiReset + ansiClrLine + "
+")
+	}
+}
+
+func (d *Dashboard) renderCommandsMobile(b *strings.Builder, snap Snapshot, th Theme, w, bodyH int) {
+	inner := w - 2
+	lines := []string{
+		" " + th.Accent + ansiBold + "SLASH COMMANDS" + ansiReset + " " + th.Muted + "(press /)" + ansiReset,
+		th.Border + strings.Repeat("─", inner) + ansiReset,
+		" " + th.Accent + "/scan" + ansiReset + "        " + th.Text + "Auto-Tune Edge/SNI" + ansiReset,
+		" " + th.Accent + "/sni <host>" + ansiReset + "  " + th.Text + "Set fronting SNI" + ansiReset,
+		" " + th.Accent + "/edge <ip>" + ansiReset + "   " + th.Text + "Pin Google Edge IP" + ansiReset,
+		" " + th.Accent + "/frag on|off" + ansiReset + " " + th.Text + "Toggle TLS Fragment" + ansiReset,
+		" " + th.Accent + "/bypass" + ansiReset + "      " + th.Text + "Toggle .ir direct" + ansiReset,
+		" " + th.Accent + "/theme <id>" + ansiReset + "  " + th.Text + "Switch TUI theme" + ansiReset,
+		" " + th.Accent + "/ca" + ansiReset + "          " + th.Text + "Export/Install CA" + ansiReset,
+		" " + th.Accent + "/save" + ansiReset + "        " + th.Text + "Save nimbex.json" + ansiReset,
+		th.Border + strings.Repeat("─", inner) + ansiReset,
+		" " + th.Muted + "SOCKS5: " + ansiReset + th.Success + snap.SocksAddr + ansiReset,
+		" " + th.Muted + "HTTP:   " + ansiReset + th.Success + snap.HTTPAddr + ansiReset,
+	}
+	for row := 0; row < bodyH; row++ {
+		ln := ""
+		if row < len(lines) {
+			ln = lines[row]
+		}
+		b.WriteString(th.Border + "│" + ansiReset + padCell(ln, inner) + th.Border + "│" + ansiReset + ansiClrLine + "
+")
 	}
 }

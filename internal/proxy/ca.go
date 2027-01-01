@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"time"
 )
@@ -208,8 +209,19 @@ func (ca *LocalCA) CertForHost(host string) (*tls.Certificate, error) {
 	return tlsCert, nil
 }
 
+func isTermuxEnv() bool {
+	if os.Getenv("TERMUX_VERSION") != "" {
+		return true
+	}
+	if strings.Contains(os.Getenv("PREFIX"), "com.termux") {
+		return true
+	}
+	return false
+}
+
 // InstallCA installs certPath into the OS trust store so browsers, curl, and
 // proxy clients (like v2rayN) trust Nimbex's local HTTPS certificates.
+// On Android/Termux, it exports nimbex-ca.crt to Downloads for Android Settings import.
 func InstallCA(certPath string) (string, error) {
 	switch runtime.GOOS {
 	case "windows":
@@ -228,6 +240,26 @@ func InstallCA(certPath string) (string, error) {
 		}
 		return string(out), nil
 	default:
+		if isTermuxEnv() {
+			data, err := os.ReadFile(certPath)
+			if err != nil {
+				return "", fmt.Errorf("read CA cert: %w", err)
+			}
+			candidates := []string{
+				"/sdcard/Download/nimbex-ca.crt",
+				filepath.Join(os.Getenv("HOME"), "storage", "downloads", "nimbex-ca.crt"),
+			}
+			for _, dest := range candidates {
+				if err := os.WriteFile(dest, data, 0o644); err == nil {
+					return fmt.Sprintf("Exported CA to %s — install via Android Settings -> Security -> Encryption & credentials -> Install a certificate -> CA certificate", dest), nil
+				}
+			}
+			fallback := filepath.Join(os.Getenv("HOME"), "nimbex-ca.crt")
+			if err := os.WriteFile(fallback, data, 0o644); err == nil {
+				return fmt.Sprintf("Exported CA to %s (run 'termux-setup-storage' once to export directly to /sdcard/Download/nimbex-ca.crt)", fallback), nil
+			}
+			return "", fmt.Errorf("could not export CA on Termux; run 'termux-setup-storage' and copy %s to /sdcard/Download/nimbex-ca.crt", certPath)
+		}
 		return "", fmt.Errorf("automatic CA install on %s requires root; run:\n  sudo cp %q /usr/local/share/ca-certificates/nimbex-ca.crt && sudo update-ca-certificates", runtime.GOOS, certPath)
 	}
 }

@@ -18,27 +18,31 @@ func IsTerminal() bool {
 	return (fi.Mode() & os.ModeCharDevice) != 0
 }
 
-// TermSize returns the current Unix/macOS terminal width and height via stty.
+// TermSize returns the current Unix/macOS/Termux terminal width and height.
+// Supports narrow mobile screens (down to 36 cols) on Android Termux.
 func TermSize() (int, int) {
 	cmd := exec.Command("stty", "size")
 	cmd.Stdin = os.Stdin
-	out, err := cmd.Output()
-	if err != nil {
-		return 100, 30
+	if out, err := cmd.Output(); err == nil {
+		parts := strings.Fields(strings.TrimSpace(string(out)))
+		if len(parts) == 2 {
+			ht, err1 := strconv.Atoi(parts[0])
+			w, err2 := strconv.Atoi(parts[1])
+			if err1 == nil && err2 == nil && w >= 36 && ht >= 14 {
+				return w, ht
+			}
+		}
 	}
-	parts := strings.Fields(strings.TrimSpace(string(out)))
-	if len(parts) != 2 {
-		return 100, 30
+
+	w, _ := strconv.Atoi(os.Getenv("COLUMNS"))
+	ht, _ := strconv.Atoi(os.Getenv("LINES"))
+	if w >= 36 && ht >= 14 {
+		return w, ht
 	}
-	ht, err1 := strconv.Atoi(parts[0])
-	w, err2 := strconv.Atoi(parts[1])
-	if err1 != nil || err2 != nil || w < 60 || ht < 20 {
-		return 100, 30
-	}
-	return w, ht
+	return 80, 24
 }
 
-// PrepareTerminal puts stdin into single-key non-echo mode on Unix/macOS and
+// PrepareTerminal puts stdin into single-key non-echo mode on Unix/macOS/Termux and
 // enters the alternate screen buffer. Returns a restore callback.
 func PrepareTerminal() func() {
 	cmd := exec.Command("stty", "-echo", "-icanon", "min", "1", "time", "0")
