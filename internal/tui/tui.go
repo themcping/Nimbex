@@ -240,10 +240,10 @@ func (d *Dashboard) render() {
 	if snap.SocksAddr != "" {
 		socksLine = "socks5h://" + snap.SocksAddr
 	}
-	b.WriteString(fmt.Sprintf("  SOCKS5: "+ansiGreen+"%-23s"+ansiReset+" Reqs: "+ansiWhite+"%-5d"+ansiReset+" Cache: "+ansiMagenta+"%d(%d%%)"+ansiReset+" Err: "+ansiRed+"%d"+ansiReset+ansiClrLine+"\n",
-		trunc(socksLine, 23), snap.Requests, snap.CacheHits, cachePct, snap.Errors))
-	b.WriteString(fmt.Sprintf("  HTTP:   "+ansiGreen+"%-23s"+ansiReset+" Down: "+ansiCyan+"%-9s"+ansiReset+" Up: "+ansiCyan+"%s"+ansiReset+ansiClrLine+"\n",
-		trunc("http://"+snap.HTTPAddr, 23), formatBytes(snap.BytesIn), formatBytes(snap.BytesOut)))
+	b.WriteString(fmt.Sprintf("  SOCKS5: "+ansiGreen+"%-24s"+ansiReset+" Reqs: "+ansiWhite+"%-5d"+ansiReset+" Cache: "+ansiMagenta+"%d(%d%%)"+ansiReset+" Err: "+ansiRed+"%d"+ansiReset+ansiClrLine+"\n",
+		trunc(socksLine, 24), snap.Requests, snap.CacheHits, cachePct, snap.Errors))
+	b.WriteString(fmt.Sprintf("  HTTP:   "+ansiGreen+"%-24s"+ansiReset+" Down: "+ansiCyan+"%-9s"+ansiReset+" Up: "+ansiCyan+"%s"+ansiReset+ansiClrLine+"\n",
+		trunc("http://"+snap.HTTPAddr, 24), formatBytes(snap.BytesIn), formatBytes(snap.BytesOut)))
 	b.WriteString(fmt.Sprintf("  CA:     %s"+ansiClrLine+"\n", trunc(snap.CAStatus, 62)))
 	b.WriteString(ansiClrLine + "\n")
 
