@@ -9,7 +9,7 @@ import (
 
 const (
 	cacheMaxBytes    = 64 * 1024 * 1024 // 64 MB total in-memory cache
-	cacheMaxItemSize = 2 * 1024 * 1024  // 2 MB max per cached asset
+	cacheMaxItemSize = 4 * 1024 * 1024  // 4 MB max per cached asset
 	cacheDefaultTTL  = 5 * time.Minute
 	cacheMaxTTL      = 30 * time.Minute
 )
@@ -94,7 +94,6 @@ func (c *responseCache) Set(key string, status int, headers map[string][]string,
 	c.curBytes += size
 }
 
-
 func (c *responseCache) Clear() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -120,7 +119,7 @@ func isCacheableRequest(r *http.Request) bool {
 		return false
 	}
 	cc := strings.ToLower(r.Header.Get("Cache-Control"))
-	if strings.Contains(cc, "no-cache") || strings.Contains(cc, "no-store") {
+	if strings.Contains(cc, "no-store") {
 		return false
 	}
 	return true
@@ -145,28 +144,35 @@ func cacheTTLForResponse(targetURL string, status int, headers map[string][]stri
 			}
 		}
 	}
-	if strings.Contains(cc, "no-store") || strings.Contains(cc, "private") || strings.Contains(cc, "no-cache") {
+	if strings.Contains(cc, "no-store") {
 		return 0
 	}
-	if strings.Contains(cc, "immutable") || strings.Contains(cc, "public") {
-		return cacheDefaultTTL
-	}
-	// Static web assets (JS, CSS, fonts, images) are safe to cache briefly for fast page loads.
-	if strings.HasPrefix(contentType, "image/") ||
+
+	isStaticAsset := strings.HasPrefix(contentType, "image/") ||
 		strings.HasPrefix(contentType, "font/") ||
 		strings.Contains(contentType, "javascript") ||
 		strings.Contains(contentType, "text/css") ||
-		strings.Contains(contentType, "application/wasm") {
+		strings.Contains(contentType, "application/wasm")
+
+	if !isStaticAsset {
+		lowerURL := strings.ToLower(targetURL)
+		if idx := strings.IndexByte(lowerURL, '?'); idx != -1 {
+			lowerURL = lowerURL[:idx]
+		}
+		for _, ext := range []string{".js", ".css", ".woff", ".woff2", ".ttf", ".png", ".jpg", ".jpeg", ".webp", ".svg", ".ico"} {
+			if strings.HasSuffix(lowerURL, ext) {
+				isStaticAsset = true
+				break
+			}
+		}
+	}
+
+	if isStaticAsset {
 		return cacheDefaultTTL
 	}
-	lowerURL := strings.ToLower(targetURL)
-	if idx := strings.IndexByte(lowerURL, '?'); idx != -1 {
-		lowerURL = lowerURL[:idx]
-	}
-	for _, ext := range []string{".js", ".css", ".woff", ".woff2", ".ttf", ".png", ".jpg", ".jpeg", ".webp", ".svg", ".ico"} {
-		if strings.HasSuffix(lowerURL, ext) {
-			return cacheDefaultTTL
-		}
+	if !strings.Contains(cc, "private") && !strings.Contains(cc, "no-cache") &&
+		(strings.Contains(cc, "immutable") || strings.Contains(cc, "public")) {
+		return cacheDefaultTTL
 	}
 	return 0
 }

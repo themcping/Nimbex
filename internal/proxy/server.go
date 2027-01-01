@@ -159,6 +159,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if isInfiniteStream(r, r.URL.String()) {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
 	s.forwardRequest(w, r, r.URL.String())
 }
 
@@ -345,6 +349,24 @@ func (s *Server) serveHTTPStream(conn net.Conn, scheme, defaultHost string) {
 			return
 		}
 
+		if isInfiniteStream(req, targetURL) {
+			resp := &http.Response{
+				StatusCode:    http.StatusNoContent,
+				ProtoMajor:    1,
+				ProtoMinor:    1,
+				Request:       req,
+				Header:        make(http.Header),
+				Body:          http.NoBody,
+				ContentLength: 0,
+			}
+			_ = resp.Write(conn)
+			_ = req.Body.Close()
+			if req.Close {
+				return
+			}
+			continue
+		}
+
 		s.writeStreamResponse(conn, req, targetURL)
 		_ = req.Body.Close()
 
@@ -460,6 +482,16 @@ func (s *Server) writeStreamResponse(conn net.Conn, req *http.Request, targetURL
 	_ = resp.Write(conn)
 
 	s.logf("OK", "[%d] %s %s (%d B, %s)", status, req.Method, targetURL, len(respBody), time.Since(start).Round(time.Millisecond))
+}
+
+
+func isInfiniteStream(r *http.Request, targetURL string) bool {
+	if strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/event-stream") {
+		return true
+	}
+	lower := strings.ToLower(targetURL)
+	return strings.Contains(lower, "signaler-pa.clients6.google.com/punctual/multi-watch") ||
+		strings.Contains(lower, "client-channel.google.com/client-channel/channel/bind")
 }
 
 func isWebSocketUpgrade(r *http.Request) bool {

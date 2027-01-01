@@ -182,7 +182,7 @@ func (c *Client) PingAll(ctx context.Context) []PingResult {
 		go func(idx int, epState *endpointState) {
 			defer wg.Done()
 			start := time.Now()
-			resp, err := c.sendToEndpoint(ctx, epState, &protocol.RelayRequest{
+			resp, err := c.sendToEndpoint(ctx, c.currentHTTPClient(), epState, &protocol.RelayRequest{
 				Action: "ping",
 				TS:     time.Now().Unix(),
 			})
@@ -203,6 +203,38 @@ func (c *Client) PingAll(ctx context.Context) []PingResult {
 	return results
 }
 
+// probeWithOpts tests a candidate DialOptions using an isolated temporary HTTP client
+// so live proxy traffic is never disrupted while AutoTune probes candidates.
+func (c *Client) probeWithOpts(ctx context.Context, opts DialOptions, timeout time.Duration) (time.Duration, string, error) {
+	if len(c.endpoints) == 0 {
+		return 0, "", errors.New("no endpoints configured")
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	tr := NewHTTPTransport(opts, timeout)
+	defer tr.CloseIdleConnections()
+
+	tempClient := &http.Client{
+		Transport: tr,
+		Timeout:   timeout,
+	}
+	start := time.Now()
+	resp, err := c.sendToEndpoint(probeCtx, tempClient, c.endpoints[0], &protocol.RelayRequest{
+		Action: "ping",
+		TS:     time.Now().Unix(),
+	})
+	lat := time.Since(start)
+	if err != nil {
+		return lat, "", err
+	}
+	runtimeName := ""
+	if resp != nil {
+		runtimeName = resp.Runtime
+	}
+	return lat, runtimeName, nil
+}
+
 // Do sends an encrypted RelayRequest across the endpoint pool with automatic
 // concurrency pacing, failover, and retry on transient Apps Script hiccups.
 func (c *Client) Do(ctx context.Context, req *protocol.RelayRequest) (*protocol.RelayResponse, error) {
@@ -221,7 +253,7 @@ func (c *Client) Do(ctx context.Context, req *protocol.RelayRequest) (*protocol.
 	var lastErr error
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		ep := c.pickEndpoint(startIdx, attempt%n)
-		resp, err := c.sendToEndpoint(ctx, ep, req)
+		resp, err := c.sendToEndpoint(ctx, c.currentHTTPClient(), ep, req)
 		if err == nil {
 			atomic.StoreInt32(&c.consecutiveFails, 0)
 			return resp, nil
@@ -245,9 +277,12 @@ func (c *Client) Do(ctx context.Context, req *protocol.RelayRequest) (*protocol.
 		}
 	}
 
-	fails := atomic.AddInt32(&c.consecutiveFails, 1)
-	if fails >= 3 && isNetworkLevelFailure(lastErr) {
-		c.maybeBackgroundHeal()
+	// Only count genuine network-level transport errors to Apps Script toward self-healing.
+	if isNetworkLevelFailure(lastErr) {
+		fails := atomic.AddInt32(&c.consecutiveFails, 1)
+		if fails >= 4 {
+			c.maybeBackgroundHeal()
+		}
 	}
 
 	return nil, fmt.Errorf("all %d Apps Script endpoint(s) failed; last error: %w", n, lastErr)
@@ -262,7 +297,7 @@ func (c *Client) maybeBackgroundHeal() {
 	}
 	now := time.Now().Unix()
 	last := atomic.LoadInt64(&c.lastTuneUnix)
-	if now-last < 30 {
+	if now-last < 45 {
 		return
 	}
 	if !atomic.CompareAndSwapInt32(&c.tuning, 0, 1) {
@@ -272,7 +307,7 @@ func (c *Client) maybeBackgroundHeal() {
 		defer atomic.StoreInt32(&c.tuning, 0)
 		atomic.StoreInt64(&c.lastTuneUnix, time.Now().Unix())
 		c.emitLog("Connection degraded; auto-scanning clean Edge IPs & SNIs...")
-		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 		defer cancel()
 		res, err := c.runAutoTuneLocked(ctx, func(m string) { c.emitLog(m) })
 		if err == nil {
@@ -326,8 +361,7 @@ func isTransient(err error) bool {
 		strings.Contains(msg, "reset by peer") ||
 		strings.Contains(msg, "http 5") ||
 		strings.Contains(msg, "429") ||
-		strings.Contains(msg, "temporary") ||
-		strings.Contains(msg, "timeout")
+		strings.Contains(msg, "temporary")
 }
 
 func isNetworkLevelFailure(err error) bool {
@@ -335,15 +369,17 @@ func isNetworkLevelFailure(err error) bool {
 		return false
 	}
 	msg := strings.ToLower(err.Error())
+	// Ignore upstream target errors returned cleanly by the Apps Script relay itself.
+	if strings.Contains(msg, "relay error:") || strings.Contains(msg, "context canceled") {
+		return false
+	}
 	return strings.Contains(msg, "post to apps script") ||
-		strings.Contains(msg, "tls") ||
+		strings.Contains(msg, "tls:") ||
 		strings.Contains(msg, "reset by peer") ||
-		strings.Contains(msg, "eof") ||
-		strings.Contains(msg, "timeout") ||
-		strings.Contains(msg, "refused")
+		strings.Contains(msg, "connection refused")
 }
 
-func (c *Client) sendToEndpoint(ctx context.Context, ep *endpointState, req *protocol.RelayRequest) (*protocol.RelayResponse, error) {
+func (c *Client) sendToEndpoint(ctx context.Context, httpClient *http.Client, ep *endpointState, req *protocol.RelayRequest) (*protocol.RelayResponse, error) {
 	select {
 	case ep.sem <- struct{}{}:
 		defer func() { <-ep.sem }()
@@ -367,7 +403,7 @@ func (c *Client) sendToEndpoint(ctx context.Context, ep *endpointState, req *pro
 	httpReq.Header.Set("Content-Type", "text/plain; charset=utf-8")
 	httpReq.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 
-	httpResp, err := c.currentHTTPClient().Do(httpReq)
+	httpResp, err := httpClient.Do(httpReq)
 	if err != nil {
 		return nil, fmt.Errorf("post to apps script: %w", err)
 	}

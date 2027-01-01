@@ -250,14 +250,14 @@ func cmdUp(args []string) error {
 
 	if useTUI {
 		edges := transport.EmbeddedEdges()
-		embeddedInfo := fmt.Sprintf("%d SNIs, %d Edge IPs built-in", len(edges.SNIs), len(edges.EdgeIPs))
+		embeddedInfo := fmt.Sprintf("%d SNI/%d IP", len(edges.SNIs), len(edges.EdgeIPs))
 
 		var dash *tui.Dashboard
 		caStatusRef := caStatus
 
 		runAutoTune := func() {
 			dash.AddLog("AUTO", "Running automatic Edge IP / SNI / Fragment tune...")
-			ctx, cancel := context.WithTimeout(runCtx, 35*time.Second)
+			ctx, cancel := context.WithTimeout(runCtx, 60*time.Second)
 			defer cancel()
 			res, err := client.AutoTune(ctx, func(m string) {
 				dash.AddLog("AUTO", m)
