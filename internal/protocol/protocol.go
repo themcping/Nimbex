@@ -1,30 +1,56 @@
 package protocol
 
 import (
+	"bytes"
+	"compress/gzip"
+	"encoding/base64"
+	"io"
 	"net/http"
 	"strings"
 )
 
 // RelayRequest is the encrypted JSON payload sent from the CLI client to Apps Script.
 type RelayRequest struct {
-	Action  string              `json:"action"` // "ping" or "fetch"
-	Method  string              `json:"method,omitempty"`
-	URL     string              `json:"url,omitempty"`
-	Headers map[string][]string `json:"headers,omitempty"`
-	BodyB64 string              `json:"body_b64,omitempty"`
-	TS      int64               `json:"ts"`
+	Action     string              `json:"action"` // "ping" or "fetch"
+	Method     string              `json:"method,omitempty"`
+	URL        string              `json:"url,omitempty"`
+	Headers    map[string][]string `json:"headers,omitempty"`
+	BodyB64    string              `json:"body_b64,omitempty"`
+	AcceptGzip bool                `json:"accept_gzip,omitempty"`
+	TS         int64               `json:"ts"`
 }
 
 // RelayResponse is the encrypted JSON payload returned by Apps Script.
 type RelayResponse struct {
-	OK      bool                `json:"ok"`
-	Action  string              `json:"action,omitempty"`
-	Runtime string              `json:"runtime,omitempty"`
-	Status  int                 `json:"status,omitempty"`
-	Headers map[string][]string `json:"headers,omitempty"`
-	BodyB64 string              `json:"body_b64,omitempty"`
-	Error   string              `json:"error,omitempty"`
-	TS      int64               `json:"ts,omitempty"`
+	OK       bool                `json:"ok"`
+	Action   string              `json:"action,omitempty"`
+	Runtime  string              `json:"runtime,omitempty"`
+	Status   int                 `json:"status,omitempty"`
+	Headers  map[string][]string `json:"headers,omitempty"`
+	BodyB64  string              `json:"body_b64,omitempty"`
+	BodyGzip bool                `json:"body_gzip,omitempty"`
+	Error    string              `json:"error,omitempty"`
+	TS       int64               `json:"ts,omitempty"`
+}
+
+// DecodeBody decodes BodyB64 and transparently gunzips it when BodyGzip is set.
+func (r *RelayResponse) DecodeBody() ([]byte, error) {
+	if r == nil || r.BodyB64 == "" {
+		return nil, nil
+	}
+	raw, err := base64.StdEncoding.DecodeString(r.BodyB64)
+	if err != nil {
+		return nil, err
+	}
+	if !r.BodyGzip || len(raw) == 0 {
+		return raw, nil
+	}
+	gr, err := gzip.NewReader(bytes.NewReader(raw))
+	if err != nil {
+		return nil, err
+	}
+	defer gr.Close()
+	return io.ReadAll(gr)
 }
 
 var hopByHopHeaders = map[string]bool{
@@ -39,11 +65,26 @@ var hopByHopHeaders = map[string]bool{
 	"upgrade":             true,
 }
 
-// FilterHeaders strips hop-by-hop headers before forwarding through the relay.
+var stripRequestHeaders = map[string]bool{
+	"host":            true,
+	"accept-encoding": true,
+	"content-length":  true,
+}
+
+var stripResponseHeaders = map[string]bool{
+	"content-length":              true,
+	"content-encoding":            true,
+	"alt-svc":                     true, // prevent browsers from upgrading to HTTP/3 (QUIC/UDP)
+	"public-key-pins":             true, // avoid pinning conflicts with local proxy CA
+	"public-key-pins-report-only": true,
+}
+
+// FilterHeaders strips hop-by-hop and relay-managed headers before forwarding.
 func FilterHeaders(src http.Header) map[string][]string {
 	out := make(map[string][]string, len(src))
 	for k, vals := range src {
-		if hopByHopHeaders[strings.ToLower(k)] {
+		lower := strings.ToLower(k)
+		if hopByHopHeaders[lower] || stripRequestHeaders[lower] {
 			continue
 		}
 		cp := make([]string, len(vals))
@@ -57,9 +98,7 @@ func FilterHeaders(src http.Header) map[string][]string {
 func CopyResponseHeaders(dst http.Header, src map[string][]string) {
 	for k, vals := range src {
 		lower := strings.ToLower(k)
-		if hopByHopHeaders[lower] || lower == "content-length" || lower == "content-encoding" {
-			// UrlFetchApp automatically decompresses gzip/deflate bodies, so we drop
-			// stale Content-Encoding and Content-Length headers and let Go set accurate ones.
+		if hopByHopHeaders[lower] || stripResponseHeaders[lower] {
 			continue
 		}
 		for _, v := range vals {

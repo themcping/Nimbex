@@ -13,6 +13,7 @@
 const FALLBACK_SECRET = 'REPLACE_WITH_64_HEX_CHAR_SECRET_FROM_NIMBEX_INIT';
 const MAX_CLOCK_SKEW_SEC = 300;
 const PROTOCOL_VERSION = 1;
+const GZIP_MIN_BYTES = 1024;
 
 const STRIP_REQUEST_HEADERS = {
   'host': true,
@@ -101,69 +102,153 @@ function doPost(e) {
 
 function handleFetch_(req) {
   const method = String(req.method || 'GET').toLowerCase();
+
+  // UrlFetchApp only supports get, delete, patch, post, put (not options/head).
+  if (method === 'options') {
+    const origin = getHeaderValue_(req.headers, 'origin') || '*';
+    const reqHeaders = getHeaderValue_(req.headers, 'access-control-request-headers') || '*';
+    const corsHeaders = {
+      'Access-Control-Allow-Origin': [origin],
+      'Access-Control-Allow-Methods': ['GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS'],
+      'Access-Control-Allow-Headers': [reqHeaders],
+      'Access-Control-Max-Age': ['86400']
+    };
+    if (origin !== '*') {
+      corsHeaders['Access-Control-Allow-Credentials'] = ['true'];
+    }
+    return {
+      ok: true,
+      status: 204,
+      headers: corsHeaders,
+      body_b64: '',
+      ts: Math.floor(Date.now() / 1000)
+    };
+  }
+
+  const effectiveMethod = method === 'head' ? 'get' : method;
   const allowedMethods = {
     'get': true,
     'post': true,
     'put': true,
     'patch': true,
-    'delete': true,
-    'head': true,
-    'options': true
+    'delete': true
   };
-  if (!allowedMethods[method]) {
+  if (!allowedMethods[effectiveMethod]) {
     return { error: 'unsupported_method: ' + method };
   }
 
   const headers = {};
+  let contentType = '';
   if (req.headers && typeof req.headers === 'object') {
     const keys = Object.keys(req.headers);
     for (let i = 0; i < keys.length; i++) {
       const k = keys[i];
-      if (STRIP_REQUEST_HEADERS[k.toLowerCase()]) {
+      const lower = k.toLowerCase();
+      if (STRIP_REQUEST_HEADERS[lower]) {
         continue;
       }
       const val = req.headers[k];
+      let joined;
       if (Array.isArray(val)) {
-        headers[k] = val.join(', ');
+        // RFC 6265: multiple Cookie headers must be joined with "; ", not ", ".
+        joined = val.join(lower === 'cookie' ? '; ' : ', ');
       } else if (val !== null && val !== undefined) {
-        headers[k] = String(val);
+        joined = String(val);
+      } else {
+        continue;
       }
+      if (lower === 'content-type') {
+        contentType = joined;
+        continue; // passed via params.contentType to avoid Apps Script header conflicts
+      }
+      headers[k] = joined;
     }
   }
 
   const params = {
-    method: method,
+    method: effectiveMethod,
     headers: headers,
     followRedirects: false,
     muteHttpExceptions: true,
     validateHttpsCertificates: true
   };
 
-  if (req.body_b64 && (method === 'post' || method === 'put' || method === 'patch' || method === 'delete')) {
-    params.payload = Utilities.base64Decode(req.body_b64);
-    if (headers['Content-Type'] || headers['content-type']) {
-      params.contentType = headers['Content-Type'] || headers['content-type'];
+  if (effectiveMethod === 'post' || effectiveMethod === 'put' || effectiveMethod === 'patch' || effectiveMethod === 'delete') {
+    if (req.body_b64) {
+      params.payload = Utilities.base64Decode(req.body_b64);
+    } else if (effectiveMethod === 'post') {
+      params.payload = '';
+    }
+    if (contentType) {
+      params.contentType = contentType;
     }
   }
 
-  const resp = UrlFetchApp.fetch(req.url, params);
-  const rawHeaders = resp.getAllHeaders() || {};
-  const normalizedHeaders = {};
-  const hKeys = Object.keys(rawHeaders);
-  for (let i = 0; i < hKeys.length; i++) {
-    const k = hKeys[i];
-    const v = rawHeaders[k];
-    normalizedHeaders[k] = Array.isArray(v) ? v.map(String) : [String(v)];
-  }
+  try {
+    let resp;
+    try {
+      resp = UrlFetchApp.fetch(req.url, params);
+    } catch (fetchErr) {
+      const msg = fetchErr && fetchErr.message ? String(fetchErr.message).toLowerCase() : '';
+      if (msg.indexOf('ssl') !== -1 || msg.indexOf('certificate') !== -1 || msg.indexOf('pkix') !== -1) {
+        params.validateHttpsCertificates = false;
+        resp = UrlFetchApp.fetch(req.url, params);
+      } else {
+        throw fetchErr;
+      }
+    }
 
-  const contentBytes = resp.getContent();
-  return {
-    ok: true,
-    status: resp.getResponseCode(),
-    headers: normalizedHeaders,
-    body_b64: Utilities.base64Encode(contentBytes),
-    ts: Math.floor(Date.now() / 1000)
-  };
+    const rawHeaders = resp.getAllHeaders() || {};
+    const normalizedHeaders = {};
+    const hKeys = Object.keys(rawHeaders);
+    for (let i = 0; i < hKeys.length; i++) {
+      const k = hKeys[i];
+      const v = rawHeaders[k];
+      normalizedHeaders[k] = Array.isArray(v) ? v.map(String) : [String(v)];
+    }
+
+    let contentBytes = method === 'head' ? [] : resp.getContent();
+    let bodyGzip = false;
+
+    // Compress responses >= 1 KB with gzip when the client supports it (4x-6x faster for HTML/JS/CSS/JSON).
+    if (req.accept_gzip && contentBytes.length >= GZIP_MIN_BYTES && typeof Utilities.gzip === 'function') {
+      try {
+        const gzBytes = Utilities.gzip(Utilities.newBlob(contentBytes)).getBytes();
+        if (gzBytes && gzBytes.length > 0 && gzBytes.length < contentBytes.length) {
+          contentBytes = gzBytes;
+          bodyGzip = true;
+        }
+      } catch (_) {
+        // Fall back to uncompressed bytes if gzip fails
+      }
+    }
+
+    const out = {
+      ok: true,
+      status: resp.getResponseCode(),
+      headers: normalizedHeaders,
+      body_b64: contentBytes.length ? Utilities.base64Encode(contentBytes) : '',
+      ts: Math.floor(Date.now() / 1000)
+    };
+    if (bodyGzip) {
+      out.body_gzip = true;
+    }
+    return out;
+  } catch (err) {
+    return { error: err && err.message ? err.message : String(err) };
+  }
+}
+
+function getHeaderValue_(headers, lowerName) {
+  if (!headers || typeof headers !== 'object') return '';
+  const keys = Object.keys(headers);
+  for (let i = 0; i < keys.length; i++) {
+    if (keys[i].toLowerCase() === lowerName) {
+      const v = headers[keys[i]];
+      return Array.isArray(v) ? String(v[0] || '') : String(v || '');
+    }
+  }
+  return '';
 }
 
 function encryptedJson_(obj, keys) {
@@ -221,22 +306,21 @@ function openEnvelope_(b64Text, encKey, macKey) {
     return null;
   }
 
-  const macOffset = wire.length - 32;
-  const headerAndCipher = wire.subarray(0, macOffset);
-  const receivedTag = wire.subarray(macOffset);
-  const expectedTag = hmacSha256_(macKey, headerAndCipher);
+  const headerAndCipher = wire.subarray(0, wire.length - 32);
+  const expectedTag = wire.subarray(wire.length - 32);
+  const actualTag = hmacSha256_(macKey, headerAndCipher);
 
-  if (!constantTimeEqual_(receivedTag, expectedTag)) {
+  if (!constantTimeEqual_(expectedTag, actualTag)) {
     return null;
   }
 
   const nonce = wire.subarray(1, 13);
-  const ciphertext = wire.subarray(13, macOffset);
+  const ciphertext = wire.subarray(13, wire.length - 32);
   return chacha20Xor_(encKey, nonce, 1, ciphertext);
 }
 
-function hmacSha256_(keyBytes, dataBytes) {
-  const sig = Utilities.computeHmacSha256Signature(toSignedBytes_(dataBytes), toSignedBytes_(keyBytes));
+function hmacSha256_(keyBytes, msgBytes) {
+  const sig = Utilities.computeHmacSha256Signature(toSignedBytes_(msgBytes), toSignedBytes_(keyBytes));
   return toUnsignedBytes_(sig);
 }
 
@@ -248,29 +332,30 @@ function chacha20Xor_(key, nonce, counter, input) {
   for (let offset = 0; offset < input.length; offset += 64) {
     chacha20Block_(key, blkCounter, nonce, block);
     blkCounter = (blkCounter + 1) >>> 0;
-    const take = Math.min(64, input.length - offset);
-    for (let i = 0; i < take; i++) {
+    const n = Math.min(64, input.length - offset);
+    for (let i = 0; i < n; i++) {
       out[offset + i] = input[offset + i] ^ block[i];
     }
   }
   return out;
 }
 
-function chacha20Block_(key, counter, nonce, out64) {
-  const s = new Uint32Array(16);
-  s[0] = 0x61707865;
-  s[1] = 0x3320646e;
-  s[2] = 0x79622d32;
-  s[3] = 0x6b206574;
-  for (let i = 0; i < 8; i++) {
-    s[4 + i] = readU32LE_(key, i * 4);
-  }
-  s[12] = counter >>> 0;
-  s[13] = readU32LE_(nonce, 0);
-  s[14] = readU32LE_(nonce, 4);
-  s[15] = readU32LE_(nonce, 8);
+function chacha20Block_(key, counter, nonce, out) {
+  const state = new Uint32Array(16);
+  state[0] = 0x61707865;
+  state[1] = 0x3320646e;
+  state[2] = 0x79622d32;
+  state[3] = 0x6b206574;
 
-  const x = new Uint32Array(s);
+  for (let i = 0; i < 8; i++) {
+    state[4 + i] = readU32LE_(key, i * 4);
+  }
+  state[12] = counter >>> 0;
+  state[13] = readU32LE_(nonce, 0);
+  state[14] = readU32LE_(nonce, 4);
+  state[15] = readU32LE_(nonce, 8);
+
+  const x = new Uint32Array(state);
   for (let r = 0; r < 10; r++) {
     // Column rounds
     qr_(x, 0, 4, 8, 12);
@@ -285,23 +370,39 @@ function chacha20Block_(key, counter, nonce, out64) {
   }
 
   for (let i = 0; i < 16; i++) {
-    const v = (x[i] + s[i]) >>> 0;
-    out64[i * 4]     = v & 0xff;
-    out64[i * 4 + 1] = (v >>> 8) & 0xff;
-    out64[i * 4 + 2] = (v >>> 16) & 0xff;
-    out64[i * 4 + 3] = (v >>> 24) & 0xff;
+    const v = (x[i] + state[i]) >>> 0;
+    out[i * 4] = v & 0xff;
+    out[i * 4 + 1] = (v >>> 8) & 0xff;
+    out[i * 4 + 2] = (v >>> 16) & 0xff;
+    out[i * 4 + 3] = (v >>> 24) & 0xff;
   }
 }
 
 function qr_(x, a, b, c, d) {
-  x[a] = (x[a] + x[b]) >>> 0; x[d] ^= x[a]; x[d] = ((x[d] << 16) | (x[d] >>> 16)) >>> 0;
-  x[c] = (x[c] + x[d]) >>> 0; x[b] ^= x[c]; x[b] = ((x[b] << 12) | (x[b] >>> 20)) >>> 0;
-  x[a] = (x[a] + x[b]) >>> 0; x[d] ^= x[a]; x[d] = ((x[d] << 8)  | (x[d] >>> 24)) >>> 0;
-  x[c] = (x[c] + x[d]) >>> 0; x[b] ^= x[c]; x[b] = ((x[b] << 7)  | (x[b] >>> 25)) >>> 0;
+  x[a] = (x[a] + x[b]) >>> 0; x[d] = rotl32_(x[d] ^ x[a], 16);
+  x[c] = (x[c] + x[d]) >>> 0; x[b] = rotl32_(x[b] ^ x[c], 12);
+  x[a] = (x[a] + x[b]) >>> 0; x[d] = rotl32_(x[d] ^ x[a], 8);
+  x[c] = (x[c] + x[d]) >>> 0; x[b] = rotl32_(x[b] ^ x[c], 7);
 }
 
-function readU32LE_(b, off) {
-  return ((b[off]) | (b[off + 1] << 8) | (b[off + 2] << 16) | (b[off + 3] << 24)) >>> 0;
+function rotl32_(v, n) {
+  return ((v << n) | (v >>> (32 - n))) >>> 0;
+}
+
+function readU32LE_(bytes, off) {
+  return (
+    (bytes[off]) |
+    (bytes[off + 1] << 8) |
+    (bytes[off + 2] << 16) |
+    (bytes[off + 3] << 24)
+  ) >>> 0;
+}
+
+function randomBytes_(n) {
+  // Mix UUID entropy + timestamp + Math.random through SHA-256 for fresh 12-byte nonces
+  const seed = Utilities.getUuid() + ':' + Date.now() + ':' + Math.random();
+  const digest = toUnsignedBytes_(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, seed, Utilities.Charset.UTF_8));
+  return digest.subarray(0, n);
 }
 
 function constantTimeEqual_(a, b) {
@@ -311,13 +412,6 @@ function constantTimeEqual_(a, b) {
     diff |= (a[i] ^ b[i]);
   }
   return diff === 0;
-}
-
-function randomBytes_(n) {
-  // Combine Apps Script UUID entropy + timestamp + Math.random via SHA-256
-  const seedStr = Utilities.getUuid() + ':' + Date.now() + ':' + Math.random();
-  const digest = toUnsignedBytes_(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, seedStr));
-  return digest.subarray(0, n);
 }
 
 function hexToBytes_(hex) {
@@ -335,6 +429,14 @@ function concatBytes_(a, b) {
   return out;
 }
 
+function utf8ToBytes_(str) {
+  return toUnsignedBytes_(Utilities.newBlob(str, 'text/plain').getBytes());
+}
+
+function bytesToUtf8_(bytes) {
+  return Utilities.newBlob(toSignedBytes_(bytes)).getDataAsString('UTF-8');
+}
+
 function toUnsignedBytes_(signedArr) {
   const out = new Uint8Array(signedArr.length);
   for (let i = 0; i < signedArr.length; i++) {
@@ -350,12 +452,4 @@ function toSignedBytes_(unsignedArr) {
     out[i] = v > 127 ? v - 256 : v;
   }
   return out;
-}
-
-function utf8ToBytes_(str) {
-  return toUnsignedBytes_(Utilities.newBlob(str, 'text/plain').getBytes());
-}
-
-function bytesToUtf8_(bytes) {
-  return Utilities.newBlob(toSignedBytes_(bytes), 'text/plain').getDataAsString('UTF-8');
 }

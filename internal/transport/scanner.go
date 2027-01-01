@@ -9,9 +9,10 @@ import (
 	"time"
 )
 
-// DefaultGoogleEdgeIPs is a curated set of Google Global Frontend (GFE) edge IPs
+// DefaultGoogleEdgeIPs is a fallback set of Google Global Frontend (GFE) edge IPs
 // serving script.google.com, fonts.google.com, and googleusercontent.com.
 var DefaultGoogleEdgeIPs = []string{
+	"216.239.38.120",
 	"142.250.185.46",
 	"142.250.186.14",
 	"142.250.186.78",
@@ -45,25 +46,30 @@ type ScanResult struct {
 // ScanEdgeIPs probes candidate Google Edge IPs concurrently using TCP + TLS handshake.
 func ScanEdgeIPs(ctx context.Context, ips []string, sni string, timeout time.Duration, fragment bool) []ScanResult {
 	if len(ips) == 0 {
-		ips = DefaultGoogleEdgeIPs
+		ips = EmbeddedEdges().EdgeIPs
 	}
 	if sni == "" {
 		sni = "script.google.com"
 	}
 	if timeout <= 0 {
-		timeout = 4 * time.Second
+		timeout = 3500 * time.Millisecond
 	}
 
 	results := make([]ScanResult, len(ips))
-	sem := make(chan struct{}, 8)
+	sem := make(chan struct{}, 10)
 	var wg sync.WaitGroup
 
 	for i, ip := range ips {
 		wg.Add(1)
 		go func(idx int, targetIP string) {
 			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				results[idx] = ScanResult{IP: targetIP, SNI: sni, Err: "canceled"}
+				return
+			}
 			results[idx] = probeEdgeIP(ctx, targetIP, sni, timeout, fragment)
 		}(i, ip)
 	}

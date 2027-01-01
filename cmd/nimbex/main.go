@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -19,6 +20,7 @@ import (
 	"github.com/nimbex/nimbex/internal/protocol"
 	"github.com/nimbex/nimbex/internal/proxy"
 	"github.com/nimbex/nimbex/internal/transport"
+	"github.com/nimbex/nimbex/internal/tui"
 )
 
 var (
@@ -30,7 +32,15 @@ var (
 func main() {
 	log.SetFlags(log.Ltime)
 
+	// If launched with no arguments and nimbex.json exists, open the interactive TUI directly.
 	if len(os.Args) < 2 {
+		if _, err := os.Stat("nimbex.json"); err == nil {
+			if err := cmdUp(nil); err != nil {
+				fmt.Fprintf(os.Stderr, "error: %v\n", err)
+				os.Exit(1)
+			}
+			return
+		}
 		printUsage()
 		os.Exit(1)
 	}
@@ -42,7 +52,7 @@ func main() {
 	switch cmd {
 	case "init":
 		err = cmdInit(args)
-	case "up":
+	case "up", "tui":
 		err = cmdUp(args)
 	case "fetch":
 		err = cmdFetch(args)
@@ -53,7 +63,9 @@ func main() {
 	case "ca":
 		err = cmdCA(args)
 	case "version", "-v", "--version":
-		fmt.Printf("nimbex %s (commit=%s, built=%s)\n", version, commit, date)
+		edges := transport.EmbeddedEdges()
+		fmt.Printf("nimbex %s (commit=%s, built=%s, embedded_snis=%d, embedded_ips=%d)\n",
+			version, commit, date, len(edges.SNIs), len(edges.EdgeIPs))
 	case "help", "-h", "--help":
 		printUsage()
 	default:
@@ -69,19 +81,19 @@ func main() {
 }
 
 func printUsage() {
-	fmt.Println(`Nimbex — Serverless Google Apps Script Tunnel (CLI)
+	fmt.Println(`Nimbex — Serverless Google Apps Script Tunnel (CLI + TUI)
 
 Usage:
   nimbex <command> [flags]
 
 Commands:
   init      Generate a new nimbex.json config with a random 256-bit secret
-  up        Start local SOCKS5 (127.0.0.1:1080) + HTTP/HTTPS (127.0.0.1:8080) proxies
+  up / tui  Start SOCKS5 (127.0.0.1:1080) + HTTP (127.0.0.1:8080) with Auto-SNI & TUI
   fetch     Fetch a single URL directly through Apps Script (zero CA required)
   ping      Test connectivity, latency, and auth against all configured endpoints
-  scan      Scan Google Global Frontend Edge IPs for lowest TLS latency
+  scan      Scan built-in Google Edge IPs & SNIs for lowest TLS latency
   ca        Manage local Root CA ('ca', 'ca install', 'ca uninstall') for HTTPS/SOCKS5
-  version   Print version and build metadata
+  version   Print version, build metadata, and embedded Edge/SNI database info
 
 Run 'nimbex <command> -h' for command-specific flags.`)
 }
@@ -118,7 +130,7 @@ func cmdInit(args []string) error {
 	fmt.Println("  1. Deploy server/Code.gs as a Google Apps Script Web App (Execute as: Me, Access: Anyone).")
 	fmt.Printf("  2. Put the deployed https://script.google.com/macros/s/.../exec URL into %s.\n", *outPath)
 	fmt.Println("  3. Run once to trust HTTPS/SOCKS5 cert: nimbex ca install")
-	fmt.Printf("  4. Run: nimbex up -c %s\n", *outPath)
+	fmt.Printf("  4. Run: nimbex up -c %s   (opens interactive TUI with Auto-SNI/Edge)\n", *outPath)
 	return nil
 }
 
@@ -128,10 +140,13 @@ func cmdUp(args []string) error {
 	listen := fs.String("listen", "", "Override HTTP proxy listen address (e.g. 127.0.0.1:8080)")
 	socks := fs.String("socks", "", "Override SOCKS5 proxy listen address (e.g. 127.0.0.1:1080, 'off' to disable)")
 	edgeIP := fs.String("edge-ip", "", "Pin Google Edge IP for script.google.com")
+	sni := fs.String("sni", "", "Override TLS SNI (e.g. www.google.com, fonts.googleapis.com)")
 	tlsFrag := fs.Bool("tls-fragment", false, "Enable TLS ClientHello fragmentation")
+	noAuto := fs.Bool("no-auto", false, "Disable automatic Edge IP / SNI / Fragment fallback")
 	noMITM := fs.Bool("no-mitm", false, "Disable local CA HTTPS proxying")
 	installCA := fs.Bool("install-ca", false, "Install local Root CA into OS trust store on startup")
 	skipPing := fs.Bool("skip-ping", false, "Skip startup endpoint health check")
+	noTUI := fs.Bool("no-tui", false, "Disable interactive TUI and print plain scrolling logs")
 	verbose := fs.Bool("v", true, "Log proxied requests")
 	_ = fs.Parse(args)
 
@@ -152,8 +167,14 @@ func cmdUp(args []string) error {
 	if *edgeIP != "" {
 		cfg.EdgeIP = *edgeIP
 	}
+	if *sni != "" {
+		cfg.SNI = *sni
+	}
 	if *tlsFrag {
 		cfg.TLSFragment = true
+	}
+	if *noAuto {
+		cfg.AutoMode = false
 	}
 	if *noMITM {
 		cfg.MITMHTTPS = false
@@ -163,25 +184,10 @@ func cmdUp(args []string) error {
 	if err != nil {
 		return err
 	}
-
-	if !*skipPing {
-		log.Printf("Checking %d Apps Script endpoint(s)...", len(cfg.Endpoints))
-		results := client.PingAll(context.Background())
-		okCount := 0
-		for _, r := range results {
-			if r.Err != nil {
-				log.Printf("  [FAIL] %s -> %v", shortEndpoint(r.Endpoint), r.Err)
-			} else {
-				okCount++
-				log.Printf("  [OK]   %s (%s, %s)", shortEndpoint(r.Endpoint), r.Latency.Round(time.Millisecond), r.Runtime)
-			}
-		}
-		if okCount == 0 {
-			log.Println("WARNING: No endpoints responded to ping. Verify your secret & Web App URL.")
-		}
-	}
+	client.SetAutoMode(cfg.AutoMode)
 
 	var localCA *proxy.LocalCA
+	caStatus := "Disabled (--no-mitm)"
 	if cfg.MITMHTTPS {
 		caDir, err := cfg.ResolveCADir()
 		if err != nil {
@@ -191,15 +197,14 @@ func cmdUp(args []string) error {
 		if err != nil {
 			return fmt.Errorf("init local CA: %w", err)
 		}
+		caStatus = "Ready (" + localCA.CertPath + ")"
 		if *installCA {
 			if _, err := proxy.InstallCA(localCA.CertPath); err != nil {
-				log.Printf("WARNING: CA install failed: %v", err)
+				caStatus = "Ready (install failed: " + err.Error() + ")"
 			} else {
-				log.Printf("Local Root CA installed into OS trust store!")
+				caStatus = "Installed in OS trust store"
 			}
 		}
-		log.Printf("HTTPS proxy CA ready: %s", localCA.CertPath)
-		log.Println("  (First time? Run `nimbex ca install` so browsers & v2rayN trust HTTPS over SOCKS5/HTTP)")
 	}
 
 	srv := proxy.NewServer(client, localCA, cfg.MITMHTTPS, cfg.MaxBodyMB, *verbose)
@@ -209,26 +214,32 @@ func cmdUp(args []string) error {
 		ReadHeaderTimeout: 15 * time.Second,
 	}
 
-	errCh := make(chan error, 2)
-
 	var socksLn net.Listener
 	if cfg.SocksListen != "" {
 		socksLn, err = net.Listen("tcp", cfg.SocksListen)
 		if err != nil {
 			return fmt.Errorf("listen socks5 %s: %w", cfg.SocksListen, err)
 		}
+	}
+
+	useTUI := !*noTUI && tui.IsTerminal()
+	runCtx, cancelRun := context.WithCancel(context.Background())
+	defer cancelRun()
+
+	var onlineFlag int32
+	if *skipPing {
+		atomic.StoreInt32(&onlineFlag, 1)
+	}
+
+	errCh := make(chan error, 2)
+	if socksLn != nil {
 		go func() {
-			log.Printf("SOCKS5 proxy listening on socks5h://%s (HTTP & HTTPS)", cfg.SocksListen)
 			if err := srv.ServeSOCKS5(socksLn); err != nil {
 				errCh <- err
 			}
 		}()
 	}
-
 	go func() {
-		log.Printf("HTTP proxy listening on   http://%s (endpoints=%d, edge_ip=%q, tls_fragment=%v)",
-			cfg.Listen, len(cfg.Endpoints), cfg.EdgeIP, cfg.TLSFragment)
-		log.Printf("Zero-CA gateway:          http://%s/proxy?url=https://api.ipify.org", cfg.Listen)
 		if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			errCh <- err
 		}
@@ -236,6 +247,178 @@ func cmdUp(args []string) error {
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+
+	if useTUI {
+		edges := transport.EmbeddedEdges()
+		embeddedInfo := fmt.Sprintf("%d SNIs, %d Edge IPs built-in", len(edges.SNIs), len(edges.EdgeIPs))
+
+		var dash *tui.Dashboard
+		caStatusRef := caStatus
+
+		runAutoTune := func() {
+			dash.AddLog("AUTO", "Running automatic Edge IP / SNI / Fragment tune...")
+			ctx, cancel := context.WithTimeout(runCtx, 35*time.Second)
+			defer cancel()
+			res, err := client.AutoTune(ctx, func(m string) {
+				dash.AddLog("AUTO", m)
+			})
+			if err != nil {
+				atomic.StoreInt32(&onlineFlag, 0)
+				dash.AddLog("ERR", "Auto-tune failed: "+err.Error())
+				return
+			}
+			atomic.StoreInt32(&onlineFlag, 1)
+			dash.AddLog("OK", fmt.Sprintf("Connected via %s (%s, %s)", res.Mode, res.Latency.Round(time.Millisecond), res.Runtime))
+		}
+
+		dash = tui.NewDashboard(tui.Actions{
+			GetSnapshot: func() tui.Snapshot {
+				st := srv.Stats()
+				opts := client.GetDialOptions()
+				return tui.Snapshot{
+					Version:      version,
+					Online:       atomic.LoadInt32(&onlineFlag) == 1,
+					Tuning:       client.IsTuning(),
+					Mode:         client.ActiveMode(),
+					EdgeIP:       opts.EdgeIP,
+					SNI:          opts.SNI,
+					Fragment:     opts.TLSFragment,
+					Endpoints:    client.EndpointCount(),
+					PingLatency:  client.LastPingLatency(),
+					SocksAddr:    cfg.SocksListen,
+					HTTPAddr:     cfg.Listen,
+					CAStatus:     caStatusRef,
+					Requests:     st.Requests,
+					CacheHits:    st.CacheHits,
+					Errors:       st.Errors,
+					BytesIn:      st.BytesIn,
+					BytesOut:     st.BytesOut,
+					EmbeddedInfo: embeddedInfo,
+				}
+			},
+			OnAutoScan: runAutoTune,
+			OnToggleFrag: func() {
+				opts := client.GetDialOptions()
+				opts.TLSFragment = !opts.TLSFragment
+				client.SetDialOptions(opts)
+				state := "OFF"
+				if opts.TLSFragment {
+					state = "ON"
+				}
+				dash.AddLog("INFO", "TLS ClientHello Fragmentation -> "+state)
+			},
+			OnPing: func() {
+				dash.AddLog("INFO", "Pinging Apps Script endpoint(s)...")
+				results := client.PingAll(runCtx)
+				okCount := 0
+				for _, r := range results {
+					if r.Err != nil {
+						dash.AddLog("ERR", fmt.Sprintf("Ping FAIL %s: %v", shortEndpoint(r.Endpoint), r.Err))
+					} else {
+						okCount++
+						dash.AddLog("OK", fmt.Sprintf("Ping OK (%s, %s)", r.Latency.Round(time.Millisecond), r.Runtime))
+					}
+				}
+				if okCount > 0 {
+					atomic.StoreInt32(&onlineFlag, 1)
+				} else {
+					atomic.StoreInt32(&onlineFlag, 0)
+				}
+			},
+			OnInstallCA: func() {
+				if localCA == nil {
+					dash.AddLog("INFO", "Local CA is disabled (--no-mitm)")
+					return
+				}
+				if _, err := proxy.InstallCA(localCA.CertPath); err != nil {
+					dash.AddLog("ERR", "CA install failed: "+err.Error())
+				} else {
+					caStatusRef = "Installed in OS trust store"
+					dash.AddLog("OK", "Local Root CA installed! Restart browser/v2rayN if open.")
+				}
+			},
+			OnClearCache: func() {
+				srv.ClearCache()
+				dash.AddLog("INFO", "Local static asset cache cleared.")
+			},
+			OnQuit: func() {
+				cancelRun()
+			},
+		})
+
+		srv.SetLogFunc(func(level, msg string) {
+			dash.AddLog(level, msg)
+		})
+		client.SetLogFunc(func(msg string) {
+			dash.AddLog("AUTO", msg)
+		})
+
+		go func() {
+			select {
+			case err := <-errCh:
+				dash.AddLog("ERR", "Listener error: "+err.Error())
+				cancelRun()
+			case <-sigCh:
+				cancelRun()
+			case <-runCtx.Done():
+			}
+		}()
+
+		if !*skipPing {
+			go func() {
+				if cfg.AutoMode {
+					runAutoTune()
+				} else {
+					results := client.PingAll(runCtx)
+					for _, r := range results {
+						if r.Err == nil {
+							atomic.StoreInt32(&onlineFlag, 1)
+							dash.AddLog("OK", fmt.Sprintf("Endpoint OK (%s, %s)", r.Latency.Round(time.Millisecond), r.Runtime))
+						} else {
+							dash.AddLog("ERR", fmt.Sprintf("Endpoint FAIL: %v", r.Err))
+						}
+					}
+				}
+			}()
+		}
+
+		dash.Run(runCtx)
+		if socksLn != nil {
+			_ = socksLn.Close()
+		}
+		shutCtx, shutCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer shutCancel()
+		return httpServer.Shutdown(shutCtx)
+	}
+
+	// Plain CLI mode (--no-tui or non-interactive stdout)
+	if !*skipPing {
+		if cfg.AutoMode {
+			log.Println("Auto-tuning connection to Google Apps Script...")
+			res, err := client.AutoTune(context.Background(), func(m string) { log.Printf("  [AUTO] %s", m) })
+			if err != nil {
+				log.Printf("WARNING: Auto-tune failed: %v", err)
+			} else {
+				log.Printf("  [OK]   Connected via %s (%s, %s)", res.Mode, res.Latency.Round(time.Millisecond), res.Runtime)
+			}
+		} else {
+			log.Printf("Checking %d Apps Script endpoint(s)...", len(cfg.Endpoints))
+			for _, r := range client.PingAll(context.Background()) {
+				if r.Err != nil {
+					log.Printf("  [FAIL] %s -> %v", shortEndpoint(r.Endpoint), r.Err)
+				} else {
+					log.Printf("  [OK]   %s (%s, %s)", shortEndpoint(r.Endpoint), r.Latency.Round(time.Millisecond), r.Runtime)
+				}
+			}
+		}
+	}
+
+	log.Printf("Local CA: %s", caStatus)
+	if cfg.SocksListen != "" {
+		log.Printf("SOCKS5 proxy listening on socks5h://%s (HTTP & HTTPS)", cfg.SocksListen)
+	}
+	log.Printf("HTTP proxy listening on   http://%s (mode=%q)", cfg.Listen, client.ActiveMode())
+	log.Printf("Zero-CA gateway:          http://%s/proxy?url=https://api.ipify.org", cfg.Listen)
 
 	select {
 	case err := <-errCh:
@@ -269,6 +452,7 @@ func cmdFetch(args []string) error {
 	body := fs.String("d", "", "Request body string")
 	showHeaders := fs.Bool("i", false, "Print HTTP status and response headers")
 	edgeIP := fs.String("edge-ip", "", "Override Google Edge IP")
+	sni := fs.String("sni", "", "Override TLS SNI")
 	tlsFrag := fs.Bool("tls-fragment", false, "Enable TLS ClientHello fragmentation")
 	var hdrs headerList
 	fs.Var(&hdrs, "H", "Extra request header (repeatable, e.g. 'Accept: application/json')")
@@ -285,6 +469,9 @@ func cmdFetch(args []string) error {
 	}
 	if *edgeIP != "" {
 		cfg.EdgeIP = *edgeIP
+	}
+	if *sni != "" {
+		cfg.SNI = *sni
 	}
 	if *tlsFrag {
 		cfg.TLSFragment = true
@@ -332,7 +519,7 @@ func cmdFetch(args []string) error {
 		fmt.Println()
 	}
 
-	decoded, err := base64.StdEncoding.DecodeString(resp.BodyB64)
+	decoded, err := resp.DecodeBody()
 	if err != nil {
 		return fmt.Errorf("decode response body: %w", err)
 	}
@@ -344,6 +531,7 @@ func cmdPing(args []string) error {
 	fs := flag.NewFlagSet("ping", flag.ExitOnError)
 	cfgPath := fs.String("c", "nimbex.json", "Path to config file")
 	edgeIP := fs.String("edge-ip", "", "Override Google Edge IP")
+	sni := fs.String("sni", "", "Override TLS SNI")
 	tlsFrag := fs.Bool("tls-fragment", false, "Enable TLS ClientHello fragmentation")
 	_ = fs.Parse(args)
 
@@ -353,6 +541,9 @@ func cmdPing(args []string) error {
 	}
 	if *edgeIP != "" {
 		cfg.EdgeIP = *edgeIP
+	}
+	if *sni != "" {
+		cfg.SNI = *sni
 	}
 	if *tlsFrag {
 		cfg.TLSFragment = true
@@ -385,7 +576,17 @@ func cmdScan(args []string) error {
 	timeoutSec := fs.Int("timeout", 4, "Per-IP probe timeout in seconds")
 	fragment := fs.Bool("fragment", false, "Test with TLS ClientHello fragmentation enabled")
 	customIPs := fs.String("ips", "", "Comma-separated custom IPs to probe (optional)")
+	listSNIs := fs.Bool("list-snis", false, "Print all built-in Google SNIs and exit")
 	_ = fs.Parse(args)
+
+	edges := transport.EmbeddedEdges()
+	if *listSNIs {
+		fmt.Printf("Built-in Google SNIs (%d, updated %s):\n", len(edges.SNIs), edges.UpdatedAt)
+		for _, s := range edges.SNIs {
+			fmt.Println(" ", s)
+		}
+		return nil
+	}
 
 	var ips []string
 	if strings.TrimSpace(*customIPs) != "" {
@@ -396,7 +597,11 @@ func cmdScan(args []string) error {
 		}
 	}
 
-	fmt.Printf("Scanning Google Edge IPs (sni=%s, fragment=%v)...\n\n", *sni, *fragment)
+	count := len(ips)
+	if count == 0 {
+		count = len(edges.EdgeIPs)
+	}
+	fmt.Printf("Scanning %d Google Edge IPs (sni=%s, fragment=%v, db=%s)...\n\n", count, *sni, *fragment, edges.UpdatedAt)
 	results := transport.ScanEdgeIPs(context.Background(), ips, *sni, time.Duration(*timeoutSec)*time.Second, *fragment)
 
 	fmt.Printf("%-18s %-8s %-10s %s\n", "IP", "STATUS", "LATENCY", "INFO")
@@ -482,6 +687,7 @@ func buildClient(cfg *config.Config) (*transport.Client, error) {
 		cfg.MaxBodyMB,
 		transport.DialOptions{
 			EdgeIP:          cfg.EdgeIP,
+			SNI:             cfg.SNI,
 			TLSFragment:     cfg.TLSFragment,
 			FragmentBytes:   cfg.FragmentBytes,
 			FragmentDelayMs: cfg.FragmentDelayMs,

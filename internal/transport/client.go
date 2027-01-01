@@ -3,7 +3,6 @@ package transport
 import (
 	"bytes"
 	"context"
-	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,23 +17,38 @@ import (
 	"github.com/nimbex/nimbex/internal/protocol"
 )
 
-const cooldownDuration = 45 * time.Second
+const (
+	cooldownDuration         = 45 * time.Second
+	maxConcurrentPerEndpoint = 12 // stays safely below Apps Script's ~30 concurrent execution cap
+)
 
 type endpointState struct {
 	url           string
+	sem           chan struct{}
 	cooldownUntil time.Time
 	lastErr       string
 }
 
 // Client manages encrypted communication with one or more Google Apps Script deployments.
 type Client struct {
-	cipher     *crypto.Cipher
-	httpClient *http.Client
-	maxBody    int64
+	cipher  *crypto.Cipher
+	maxBody int64
+	timeout time.Duration
+
+	transportMu sync.RWMutex
+	httpClient  *http.Client
+	dialOpts    DialOptions
 
 	mu        sync.Mutex
 	endpoints []*endpointState
 	rr        uint64
+
+	autoMode         bool
+	tuning           int32
+	consecutiveFails int32
+	lastTuneUnix     int64
+	lastPingMs       int64
+	onLog            func(string)
 }
 
 // NewClient constructs a pooled Apps Script transport client.
@@ -47,37 +61,108 @@ func NewClient(secretHex string, endpoints []string, timeout time.Duration, maxB
 		return nil, errors.New("at least one endpoint is required")
 	}
 	if timeout <= 0 {
-		timeout = 30 * time.Second
+		timeout = 60 * time.Second
 	}
 	if maxBodyMB <= 0 {
-		maxBodyMB = 20
-	}
-
-	tr := &http.Transport{
-		DialContext:           NewDialContext(dialOpts),
-		TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12},
-		MaxIdleConns:          64,
-		MaxIdleConnsPerHost:   32,
-		IdleConnTimeout:       60 * time.Second,
-		TLSHandshakeTimeout:   12 * time.Second,
-		ResponseHeaderTimeout: timeout,
-		ForceAttemptHTTP2:     true,
+		maxBodyMB = 45
 	}
 
 	eps := make([]*endpointState, len(endpoints))
 	for i, ep := range endpoints {
-		eps[i] = &endpointState{url: ep}
+		eps[i] = &endpointState{
+			url: ep,
+			sem: make(chan struct{}, maxConcurrentPerEndpoint),
+		}
 	}
 
 	return &Client{
-		cipher: cipher,
+		cipher:  cipher,
+		maxBody: int64(maxBodyMB) * 1024 * 1024,
+		timeout: timeout,
 		httpClient: &http.Client{
-			Transport: tr,
+			Transport: NewHTTPTransport(dialOpts, timeout),
 			Timeout:   timeout,
 		},
-		maxBody:   int64(maxBodyMB) * 1024 * 1024,
+		dialOpts:  dialOpts,
 		endpoints: eps,
+		autoMode:  true,
 	}, nil
+}
+
+// SetAutoMode enables or disables background self-healing AutoTune on repeated failures.
+func (c *Client) SetAutoMode(enabled bool) {
+	c.mu.Lock()
+	c.autoMode = enabled
+	c.mu.Unlock()
+}
+
+// SetLogFunc sets an optional callback for auto-transport status logs.
+func (c *Client) SetLogFunc(fn func(string)) {
+	c.mu.Lock()
+	c.onLog = fn
+	c.mu.Unlock()
+}
+
+func (c *Client) emitLog(msg string) {
+	c.mu.Lock()
+	fn := c.onLog
+	c.mu.Unlock()
+	if fn != nil {
+		fn(msg)
+	}
+}
+
+// SetDialOptions hot-swaps the underlying HTTP transport with new Edge IP / SNI / Fragment settings.
+func (c *Client) SetDialOptions(opts DialOptions) {
+	newClient := &http.Client{
+		Transport: NewHTTPTransport(opts, c.timeout),
+		Timeout:   c.timeout,
+	}
+	c.transportMu.Lock()
+	old := c.httpClient
+	c.httpClient = newClient
+	c.dialOpts = opts
+	c.transportMu.Unlock()
+	if old != nil {
+		old.CloseIdleConnections()
+	}
+}
+
+// GetDialOptions returns the active DialOptions.
+func (c *Client) GetDialOptions() DialOptions {
+	c.transportMu.RLock()
+	defer c.transportMu.RUnlock()
+	return c.dialOpts
+}
+
+// ActiveMode returns a concise label of the currently active transport configuration.
+func (c *Client) ActiveMode() string {
+	return c.GetDialOptions().ModeLabel()
+}
+
+// IsTuning reports whether an AutoTune scan is currently in progress.
+func (c *Client) IsTuning() bool {
+	return atomic.LoadInt32(&c.tuning) == 1
+}
+
+// LastPingLatency returns the last measured Apps Script round-trip ping latency.
+func (c *Client) LastPingLatency() time.Duration {
+	ms := atomic.LoadInt64(&c.lastPingMs)
+	if ms <= 0 {
+		return 0
+	}
+	return time.Duration(ms) * time.Millisecond
+}
+
+// EndpointCount returns the number of configured Apps Script deployments.
+func (c *Client) EndpointCount() int {
+	return len(c.endpoints)
+}
+
+func (c *Client) currentHTTPClient() *http.Client {
+	c.transportMu.RLock()
+	defer c.transportMu.RUnlock()
+	return c.httpClient
 }
 
 // PingResult reports latency and status for a single Apps Script endpoint.
@@ -94,51 +179,107 @@ func (c *Client) PingAll(ctx context.Context) []PingResult {
 	var wg sync.WaitGroup
 	for i, ep := range c.endpoints {
 		wg.Add(1)
-		go func(idx int, url string) {
+		go func(idx int, epState *endpointState) {
 			defer wg.Done()
 			start := time.Now()
-			resp, err := c.sendToEndpoint(ctx, url, &protocol.RelayRequest{
+			resp, err := c.sendToEndpoint(ctx, epState, &protocol.RelayRequest{
 				Action: "ping",
 				TS:     time.Now().Unix(),
 			})
+			lat := time.Since(start)
 			res := PingResult{
-				Endpoint: url,
-				Latency:  time.Since(start),
+				Endpoint: epState.url,
+				Latency:  lat,
 				Err:      err,
 			}
 			if err == nil && resp != nil {
 				res.Runtime = resp.Runtime
+				atomic.StoreInt64(&c.lastPingMs, lat.Milliseconds())
 			}
 			results[idx] = res
-		}(i, ep.url)
+		}(i, ep)
 	}
 	wg.Wait()
 	return results
 }
 
-// Do sends an encrypted RelayRequest across the endpoint pool with automatic failover.
+// Do sends an encrypted RelayRequest across the endpoint pool with automatic
+// concurrency pacing, failover, and retry on transient Apps Script hiccups.
 func (c *Client) Do(ctx context.Context, req *protocol.RelayRequest) (*protocol.RelayResponse, error) {
 	if req.TS == 0 {
 		req.TS = time.Now().Unix()
 	}
+	req.AcceptGzip = true
 
 	n := len(c.endpoints)
 	startIdx := int(atomic.AddUint64(&c.rr, 1)-1) % n
+	maxAttempts := n
+	if maxAttempts == 1 {
+		maxAttempts = 2 // allow one retry on transient errors for single-endpoint configs
+	}
 
 	var lastErr error
-	for attempt := 0; attempt < n; attempt++ {
-		ep := c.pickEndpoint(startIdx, attempt)
-		resp, err := c.sendToEndpoint(ctx, ep.url, req)
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		ep := c.pickEndpoint(startIdx, attempt%n)
+		resp, err := c.sendToEndpoint(ctx, ep, req)
 		if err == nil {
+			atomic.StoreInt32(&c.consecutiveFails, 0)
 			return resp, nil
 		}
 		lastErr = err
 		if shouldCooldown(err) {
 			c.markCooldown(ep, err)
 		}
+		if n == 1 && !isTransient(err) {
+			break
+		}
+		if ctx.Err() != nil {
+			break
+		}
+		if n == 1 && attempt+1 < maxAttempts {
+			select {
+			case <-time.After(250 * time.Millisecond):
+			case <-ctx.Done():
+				return nil, fmt.Errorf("all %d Apps Script endpoint(s) failed; last error: %w", n, lastErr)
+			}
+		}
+	}
+
+	fails := atomic.AddInt32(&c.consecutiveFails, 1)
+	if fails >= 3 && isNetworkLevelFailure(lastErr) {
+		c.maybeBackgroundHeal()
 	}
 
 	return nil, fmt.Errorf("all %d Apps Script endpoint(s) failed; last error: %w", n, lastErr)
+}
+
+func (c *Client) maybeBackgroundHeal() {
+	c.mu.Lock()
+	enabled := c.autoMode
+	c.mu.Unlock()
+	if !enabled {
+		return
+	}
+	now := time.Now().Unix()
+	last := atomic.LoadInt64(&c.lastTuneUnix)
+	if now-last < 30 {
+		return
+	}
+	if !atomic.CompareAndSwapInt32(&c.tuning, 0, 1) {
+		return
+	}
+	go func() {
+		defer atomic.StoreInt32(&c.tuning, 0)
+		atomic.StoreInt64(&c.lastTuneUnix, time.Now().Unix())
+		c.emitLog("Connection degraded; auto-scanning clean Edge IPs & SNIs...")
+		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+		defer cancel()
+		res, err := c.runAutoTuneLocked(ctx, func(m string) { c.emitLog(m) })
+		if err == nil {
+			atomic.StoreInt32(&c.consecutiveFails, 0)
+			c.emitLog(fmt.Sprintf("Auto-healed -> %s (%s)", res.Mode, res.Latency.Round(time.Millisecond)))
+		}
+	}()
 }
 
 func (c *Client) pickEndpoint(startIdx, attempt int) *endpointState {
@@ -147,14 +288,12 @@ func (c *Client) pickEndpoint(startIdx, attempt int) *endpointState {
 
 	now := time.Now()
 	n := len(c.endpoints)
-	// First prefer an endpoint not currently in cooldown.
 	for i := attempt; i < n; i++ {
 		cand := c.endpoints[(startIdx+i)%n]
 		if now.After(cand.cooldownUntil) {
 			return cand
 		}
 	}
-	// If all are cooling down, fall back to round-robin anyway.
 	return c.endpoints[(startIdx+attempt)%n]
 }
 
@@ -176,7 +315,42 @@ func shouldCooldown(err error) bool {
 		strings.Contains(msg, "http 5")
 }
 
-func (c *Client) sendToEndpoint(ctx context.Context, endpointURL string, req *protocol.RelayRequest) (*protocol.RelayResponse, error) {
+func isTransient(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "address unavailable") ||
+		strings.Contains(msg, "آدرس موجود نیست") ||
+		strings.Contains(msg, "eof") ||
+		strings.Contains(msg, "reset by peer") ||
+		strings.Contains(msg, "http 5") ||
+		strings.Contains(msg, "429") ||
+		strings.Contains(msg, "temporary") ||
+		strings.Contains(msg, "timeout")
+}
+
+func isNetworkLevelFailure(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "post to apps script") ||
+		strings.Contains(msg, "tls") ||
+		strings.Contains(msg, "reset by peer") ||
+		strings.Contains(msg, "eof") ||
+		strings.Contains(msg, "timeout") ||
+		strings.Contains(msg, "refused")
+}
+
+func (c *Client) sendToEndpoint(ctx context.Context, ep *endpointState, req *protocol.RelayRequest) (*protocol.RelayResponse, error) {
+	select {
+	case ep.sem <- struct{}{}:
+		defer func() { <-ep.sem }()
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+
 	plain, err := json.Marshal(req)
 	if err != nil {
 		return nil, fmt.Errorf("marshal request: %w", err)
@@ -186,14 +360,14 @@ func (c *Client) sendToEndpoint(ctx context.Context, endpointURL string, req *pr
 		return nil, fmt.Errorf("encrypt request: %w", err)
 	}
 
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpointURL, bytes.NewBufferString(sealed))
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, ep.url, bytes.NewBufferString(sealed))
 	if err != nil {
 		return nil, fmt.Errorf("build request: %w", err)
 	}
 	httpReq.Header.Set("Content-Type", "text/plain; charset=utf-8")
 	httpReq.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 
-	httpResp, err := c.httpClient.Do(httpReq)
+	httpResp, err := c.currentHTTPClient().Do(httpReq)
 	if err != nil {
 		return nil, fmt.Errorf("post to apps script: %w", err)
 	}

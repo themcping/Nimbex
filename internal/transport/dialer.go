@@ -2,19 +2,83 @@ package transport
 
 import (
 	"context"
+	"crypto/tls"
 	"net"
+	"net/http"
 	"strings"
 	"sync"
 	"time"
 )
 
-// DialOptions controls Google Edge IP pinning and TLS ClientHello fragmentation.
+// DialOptions controls Google Edge IP pinning, custom SNI, and TLS ClientHello fragmentation.
 type DialOptions struct {
 	EdgeIP          string
+	SNI             string
 	TLSFragment     bool
 	FragmentBytes   int
 	FragmentDelayMs int
 	DialTimeout     time.Duration
+}
+
+// ModeLabel returns a human-readable summary of the active transport mode.
+func (o DialOptions) ModeLabel() string {
+	parts := make([]string, 0, 3)
+	if o.EdgeIP != "" {
+		parts = append(parts, "Edge "+o.EdgeIP)
+	} else {
+		parts = append(parts, "Direct")
+	}
+	if o.SNI != "" && !strings.EqualFold(o.SNI, "script.google.com") {
+		parts = append(parts, "SNI "+o.SNI)
+	}
+	if o.TLSFragment {
+		parts = append(parts, "Fragment")
+	}
+	return strings.Join(parts, " + ")
+}
+
+// NewHTTPTransport creates an *http.Transport configured with DialOptions.
+func NewHTTPTransport(opts DialOptions, timeout time.Duration) *http.Transport {
+	dialCtx := NewDialContext(opts)
+	tr := &http.Transport{
+		DialContext:           dialCtx,
+		TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12},
+		MaxIdleConns:          64,
+		MaxIdleConnsPerHost:   32,
+		IdleConnTimeout:       60 * time.Second,
+		TLSHandshakeTimeout:   12 * time.Second,
+		ResponseHeaderTimeout: timeout,
+		ForceAttemptHTTP2:     true,
+	}
+
+	// If a custom Google Fronting SNI is configured, override DialTLSContext for Google hosts
+	// while keeping the real HTTP Host header (script.google.com) intact inside the TLS tunnel.
+	if opts.SNI != "" && !strings.EqualFold(opts.SNI, "script.google.com") {
+		tr.ForceAttemptHTTP2 = false
+		tr.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			rawConn, err := dialCtx(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			host, _, _ := net.SplitHostPort(addr)
+			serverName := host
+			if isGoogleHost(host) {
+				serverName = opts.SNI
+			}
+			tlsConn := tls.Client(rawConn, &tls.Config{
+				ServerName: serverName,
+				MinVersion: tls.VersionTLS12,
+				NextProtos: []string{"http/1.1"},
+			})
+			if err := tlsConn.HandshakeContext(ctx); err != nil {
+				_ = rawConn.Close()
+				return nil, err
+			}
+			return tlsConn, nil
+		}
+	}
+
+	return tr
 }
 
 // NewDialContext returns a DialContext function that optionally pins Google

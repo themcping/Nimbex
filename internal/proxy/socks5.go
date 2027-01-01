@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"net"
 	"strconv"
 	"time"
@@ -124,14 +123,13 @@ func (s *Server) handleSOCKS5Conn(conn net.Conn) {
 	// TLS ClientHello starts with record type 0x16 (Handshake).
 	if firstByte[0] == 0x16 {
 		if !s.mitmHTTPS || s.ca == nil {
-			if s.verbose {
-				log.Printf("[SOCKS5] TLS to %s rejected (local CA disabled)", targetAddr)
-			}
+			s.logf("ERR", "[SOCKS5] TLS to %s rejected (local CA disabled)", targetAddr)
 			return
 		}
 
 		tlsConn := tls.Server(bufferedConn, &tls.Config{
 			MinVersion: tls.VersionTLS12,
+			NextProtos: []string{"http/1.1"},
 			GetCertificate: func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
 				name := hello.ServerName
 				if name == "" {
@@ -141,14 +139,12 @@ func (s *Server) handleSOCKS5Conn(conn net.Conn) {
 			},
 		})
 		if err := tlsConn.Handshake(); err != nil {
-			if s.verbose {
-				log.Printf("[SOCKS5] TLS handshake failed for %s: %v", targetAddr, err)
-			}
+			s.logf("ERR", "[SOCKS5] TLS handshake failed for %s: %v", targetAddr, err)
 			return
 		}
 		defer tlsConn.Close()
 
-		defaultHost := targetHost
+		defaultHost := formatHostForURL(targetHost)
 		if targetPort != 443 {
 			defaultHost = targetAddr
 		}
@@ -158,7 +154,7 @@ func (s *Server) handleSOCKS5Conn(conn net.Conn) {
 
 	// Plain HTTP over SOCKS5
 	if looksLikeHTTP(firstByte[0]) {
-		defaultHost := targetHost
+		defaultHost := formatHostForURL(targetHost)
 		if targetPort != 80 {
 			defaultHost = targetAddr
 		}
@@ -166,9 +162,7 @@ func (s *Server) handleSOCKS5Conn(conn net.Conn) {
 		return
 	}
 
-	if s.verbose {
-		log.Printf("[SOCKS5] Unsupported non-HTTP protocol to %s (first byte 0x%02x); Apps Script only supports HTTP/HTTPS", targetAddr, firstByte[0])
-	}
+	s.logf("INFO", "[SOCKS5] Non-HTTP protocol to %s (0x%02x)", targetAddr, firstByte[0])
 }
 
 func readSOCKS5Addr(r *bufio.Reader, atyp byte) (string, error) {

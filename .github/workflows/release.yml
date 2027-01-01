@@ -7,9 +7,13 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release version tag (e.g. v1.0.0)'
+        description: 'Release version tag (e.g. v1.2.0)'
         required: true
-        default: 'v1.0.0'
+        default: 'v1.2.0'
+      create_release:
+        description: 'Create GitHub Release on manual dispatch'
+        type: boolean
+        default: true
 
 permissions:
   contents: write
@@ -21,16 +25,21 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Refresh Built-in Google Edge IP / CIDR Dataset
+        run: python3 scripts/update_edges.py
+
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
           go-version: '1.22'
           cache: false
 
-      - name: Run Tests
-        run: go test -v ./...
+      - name: Vet & Test
+        run: |
+          go vet ./...
+          go test -race -v ./...
 
-      - name: Build CLI Binaries
+      - name: Build CLI + TUI Binaries
         env:
           VERSION: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
         run: |
@@ -72,9 +81,11 @@ jobs:
           path: dist/
 
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.create_release)
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          name: Nimbex ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
           generate_release_notes: true
           files: |
             dist/nimbex-*

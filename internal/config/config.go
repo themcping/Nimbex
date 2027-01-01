@@ -18,7 +18,9 @@ type Config struct {
 	TimeoutSec      int      `json:"timeout_sec"`
 	MITMHTTPS       bool     `json:"mitm_https"`
 	CADir           string   `json:"ca_dir"`
+	AutoMode        bool     `json:"auto_mode"`
 	EdgeIP          string   `json:"edge_ip"`
+	SNI             string   `json:"sni"`
 	TLSFragment     bool     `json:"tls_fragment"`
 	FragmentBytes   int      `json:"fragment_bytes"`
 	FragmentDelayMs int      `json:"fragment_delay_ms"`
@@ -32,14 +34,16 @@ func Default(secret string) *Config {
 		SocksListen:     "127.0.0.1:1080",
 		Secret:          secret,
 		Endpoints:       []string{"https://script.google.com/macros/s/REPLACE_WITH_DEPLOYMENT_ID/exec"},
-		TimeoutSec:      30,
+		TimeoutSec:      60,
 		MITMHTTPS:       true,
 		CADir:           "",
+		AutoMode:        true,
 		EdgeIP:          "",
+		SNI:             "",
 		TLSFragment:     false,
 		FragmentBytes:   40,
 		FragmentDelayMs: 15,
-		MaxBodyMB:       20,
+		MaxBodyMB:       45,
 	}
 }
 
@@ -80,11 +84,12 @@ func (c *Config) normalize() {
 	c.Listen = strings.TrimSpace(c.Listen)
 	c.SocksListen = strings.TrimSpace(c.SocksListen)
 	c.EdgeIP = strings.TrimSpace(c.EdgeIP)
+	c.SNI = strings.TrimSpace(c.SNI)
 	if c.Listen == "" {
 		c.Listen = "127.0.0.1:8080"
 	}
 	if c.TimeoutSec <= 0 {
-		c.TimeoutSec = 30
+		c.TimeoutSec = 60
 	}
 	if c.FragmentBytes <= 0 {
 		c.FragmentBytes = 40
@@ -93,7 +98,7 @@ func (c *Config) normalize() {
 		c.FragmentDelayMs = 0
 	}
 	if c.MaxBodyMB <= 0 {
-		c.MaxBodyMB = 20
+		c.MaxBodyMB = 45
 	}
 	cleaned := make([]string, 0, len(c.Endpoints))
 	for _, ep := range c.Endpoints {

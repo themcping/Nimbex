@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -24,27 +25,82 @@ import (
 type Server struct {
 	client    *transport.Client
 	ca        *LocalCA
+	cache     *responseCache
 	mitmHTTPS bool
 	maxBody   int64
 	verbose   bool
 
-	reqCount uint64
-	errCount uint64
-	bytesIn  uint64
-	bytesOut uint64
+	reqCount   uint64
+	cacheHits  uint64
+	errCount   uint64
+	bytesIn    uint64
+	bytesOut   uint64
+
+	logMu sync.RWMutex
+	logFn func(level, msg string)
 }
 
 // NewServer creates a local Nimbex proxy server.
 func NewServer(client *transport.Client, ca *LocalCA, mitmHTTPS bool, maxBodyMB int, verbose bool) *Server {
 	if maxBodyMB <= 0 {
-		maxBodyMB = 20
+		maxBodyMB = 45
 	}
 	return &Server{
 		client:    client,
 		ca:        ca,
+		cache:     newResponseCache(),
 		mitmHTTPS: mitmHTTPS,
 		maxBody:   int64(maxBodyMB) * 1024 * 1024,
 		verbose:   verbose,
+	}
+}
+
+
+// StatsSnapshot captures live proxy traffic counters for the TUI and /healthz.
+type StatsSnapshot struct {
+	Requests  uint64
+	CacheHits uint64
+	Errors    uint64
+	BytesIn   uint64
+	BytesOut  uint64
+}
+
+// Stats returns a point-in-time snapshot of traffic counters.
+func (s *Server) Stats() StatsSnapshot {
+	return StatsSnapshot{
+		Requests:  atomic.LoadUint64(&s.reqCount),
+		CacheHits: atomic.LoadUint64(&s.cacheHits),
+		Errors:    atomic.LoadUint64(&s.errCount),
+		BytesIn:   atomic.LoadUint64(&s.bytesIn),
+		BytesOut:  atomic.LoadUint64(&s.bytesOut),
+	}
+}
+
+// ClearCache purges all entries from the local in-memory asset cache.
+func (s *Server) ClearCache() {
+	if s.cache != nil {
+		s.cache.Clear()
+	}
+}
+
+// SetLogFunc redirects proxy traffic logs to a custom handler (such as the TUI).
+func (s *Server) SetLogFunc(fn func(level, msg string)) {
+	s.logMu.Lock()
+	s.logFn = fn
+	s.logMu.Unlock()
+}
+
+func (s *Server) logf(level, format string, args ...any) {
+	msg := fmt.Sprintf(format, args...)
+	s.logMu.RLock()
+	fn := s.logFn
+	s.logMu.RUnlock()
+	if fn != nil {
+		fn(level, msg)
+		return
+	}
+	if s.verbose || level == "ERR" {
+		log.Print(msg)
 	}
 }
 
@@ -61,8 +117,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/healthz":
 			w.Header().Set("Content-Type", "application/json")
-			fmt.Fprintf(w, `{"ok":true,"requests":%d,"errors":%d,"bytes_in":%d,"bytes_out":%d}`,
+			fmt.Fprintf(w, `{"ok":true,"requests":%d,"cache_hits":%d,"errors":%d,"bytes_in":%d,"bytes_out":%d}`,
 				atomic.LoadUint64(&s.reqCount),
+				atomic.LoadUint64(&s.cacheHits),
 				atomic.LoadUint64(&s.errCount),
 				atomic.LoadUint64(&s.bytesIn),
 				atomic.LoadUint64(&s.bytesOut),
@@ -88,12 +145,38 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// Google Apps Script UrlFetchApp does not support OPTIONS; answer CORS
+	// preflight locally in 0 ms to avoid errors and save daily quota.
+	if r.Method == http.MethodOptions {
+		writeCORSHeaders(w.Header(), r.Header)
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+
+	// Reject WebSocket upgrades immediately so web apps fall back to HTTP polling right away.
+	if isWebSocketUpgrade(r) {
+		http.Error(w, "WebSockets are not supported over Apps Script relay", http.StatusUpgradeRequired)
+		return
+	}
+
 	s.forwardRequest(w, r, r.URL.String())
 }
 
 func (s *Server) forwardRequest(w http.ResponseWriter, r *http.Request, targetURL string) {
 	start := time.Now()
 	atomic.AddUint64(&s.reqCount, 1)
+
+	cacheable := s.cache != nil && isCacheableRequest(r)
+	if cacheable {
+		if ent, ok := s.cache.Get(targetURL); ok {
+			atomic.AddUint64(&s.cacheHits, 1)
+			protocol.CopyResponseHeaders(w.Header(), ent.headers)
+			w.WriteHeader(ent.status)
+			_, _ = w.Write(ent.body)
+			s.logf("CACHE", "[%d] GET %s (%d B, 0ms)", ent.status, targetURL, len(ent.body))
+			return
+		}
+	}
 
 	var bodyB64 string
 	if r.Body != nil {
@@ -121,12 +204,12 @@ func (s *Server) forwardRequest(w http.ResponseWriter, r *http.Request, targetUR
 	relayResp, err := s.client.Do(r.Context(), relayReq)
 	if err != nil {
 		atomic.AddUint64(&s.errCount, 1)
-		log.Printf("[ERR] %s %s -> %v", r.Method, targetURL, err)
+		s.logf("ERR", "%s %s -> %v", r.Method, targetURL, err)
 		http.Error(w, "nimbex relay error: "+err.Error(), http.StatusBadGateway)
 		return
 	}
 
-	respBody, err := base64.StdEncoding.DecodeString(relayResp.BodyB64)
+	respBody, err := relayResp.DecodeBody()
 	if err != nil {
 		atomic.AddUint64(&s.errCount, 1)
 		http.Error(w, "invalid relay body encoding", http.StatusBadGateway)
@@ -134,19 +217,24 @@ func (s *Server) forwardRequest(w http.ResponseWriter, r *http.Request, targetUR
 	}
 	atomic.AddUint64(&s.bytesIn, uint64(len(respBody)))
 
-	protocol.CopyResponseHeaders(w.Header(), relayResp.Headers)
 	status := relayResp.Status
 	if status <= 0 {
 		status = http.StatusOK
 	}
+
+	if cacheable {
+		if ttl := cacheTTLForResponse(targetURL, status, relayResp.Headers); ttl > 0 {
+			s.cache.Set(targetURL, status, relayResp.Headers, respBody, ttl)
+		}
+	}
+
+	protocol.CopyResponseHeaders(w.Header(), relayResp.Headers)
 	w.WriteHeader(status)
 	if status != http.StatusNoContent && status != http.StatusNotModified && r.Method != http.MethodHead {
 		_, _ = w.Write(respBody)
 	}
 
-	if s.verbose {
-		log.Printf("[%d] %s %s (%d B, %s)", status, r.Method, targetURL, len(respBody), time.Since(start).Round(time.Millisecond))
-	}
+	s.logf("OK", "[%d] %s %s (%d B, %s)", status, r.Method, targetURL, len(respBody), time.Since(start).Round(time.Millisecond))
 }
 
 func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
@@ -171,29 +259,27 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	host := r.Host
-	cert, err := s.ca.CertForHost(host)
-	if err != nil {
-		log.Printf("[ERR] sign cert for %s: %v", host, err)
-		clientConn.Close()
-		return
-	}
-
+	connectHost := r.Host
 	tlsConn := tls.Server(clientConn, &tls.Config{
-		Certificates: []tls.Certificate{*cert},
-		MinVersion:   tls.VersionTLS12,
+		MinVersion: tls.VersionTLS12,
+		NextProtos: []string{"http/1.1"},
+		GetCertificate: func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+			name := hello.ServerName
+			if name == "" {
+				name = connectHost
+			}
+			return s.ca.CertForHost(name)
+		},
 	})
 	if err := tlsConn.Handshake(); err != nil {
-		if s.verbose {
-			log.Printf("[TLS] client handshake failed for %s: %v", host, err)
-		}
+		s.logf("ERR", "[TLS] handshake failed for %s: %v", connectHost, err)
 		tlsConn.Close()
 		return
 	}
 
 	go func() {
 		defer tlsConn.Close()
-		s.serveHTTPStream(tlsConn, "https", host)
+		s.serveHTTPStream(tlsConn, "https", connectHost)
 	}()
 }
 
@@ -203,17 +289,62 @@ func (s *Server) serveHTTPStream(conn net.Conn, scheme, defaultHost string) {
 	reader := bufio.NewReader(conn)
 
 	for {
-		_ = conn.SetReadDeadline(time.Now().Add(60 * time.Second))
+		_ = conn.SetReadDeadline(time.Now().Add(75 * time.Second))
 		req, err := http.ReadRequest(reader)
 		if err != nil {
 			return
 		}
 
-		reqHost := req.Host
-		if reqHost == "" {
-			reqHost = defaultHost
+		var targetURL string
+		if req.URL.IsAbs() {
+			targetURL = req.URL.String()
+		} else {
+			reqHost := formatHostForURL(req.Host)
+			if reqHost == "" {
+				reqHost = formatHostForURL(defaultHost)
+			}
+			targetURL = fmt.Sprintf("%s://%s%s", scheme, reqHost, req.URL.RequestURI())
 		}
-		targetURL := fmt.Sprintf("%s://%s%s", scheme, reqHost, req.URL.RequestURI())
+
+		// Handle CORS preflight OPTIONS locally (UrlFetchApp does not support OPTIONS).
+		if req.Method == http.MethodOptions {
+			hdr := make(http.Header)
+			writeCORSHeaders(hdr, req.Header)
+			resp := &http.Response{
+				StatusCode:    http.StatusNoContent,
+				ProtoMajor:    1,
+				ProtoMinor:    1,
+				Request:       req,
+				Header:        hdr,
+				Body:          http.NoBody,
+				ContentLength: 0,
+			}
+			_ = resp.Write(conn)
+			_ = req.Body.Close()
+			if req.Close {
+				return
+			}
+			continue
+		}
+
+		// Fail WebSocket upgrades immediately so web apps switch to HTTP polling right away.
+		if isWebSocketUpgrade(req) {
+			msg := "WebSockets are not supported over Apps Script relay"
+			resp := &http.Response{
+				StatusCode:    http.StatusUpgradeRequired,
+				ProtoMajor:    1,
+				ProtoMinor:    1,
+				Request:       req,
+				Header:        make(http.Header),
+				Body:          io.NopCloser(strings.NewReader(msg)),
+				ContentLength: int64(len(msg)),
+			}
+			resp.Header.Set("Content-Type", "text/plain; charset=utf-8")
+			_ = resp.Write(conn)
+			_ = req.Body.Close()
+			return
+		}
+
 		s.writeStreamResponse(conn, req, targetURL)
 		_ = req.Body.Close()
 
@@ -227,6 +358,27 @@ func (s *Server) writeStreamResponse(conn net.Conn, req *http.Request, targetURL
 	start := time.Now()
 	atomic.AddUint64(&s.reqCount, 1)
 
+	cacheable := s.cache != nil && isCacheableRequest(req)
+	if cacheable {
+		if ent, ok := s.cache.Get(targetURL); ok {
+			atomic.AddUint64(&s.cacheHits, 1)
+			hdr := make(http.Header)
+			protocol.CopyResponseHeaders(hdr, ent.headers)
+			resp := &http.Response{
+				StatusCode:    ent.status,
+				ProtoMajor:    1,
+				ProtoMinor:    1,
+				Request:       req,
+				Header:        hdr,
+				Body:          io.NopCloser(bytes.NewReader(ent.body)),
+				ContentLength: int64(len(ent.body)),
+			}
+			_ = resp.Write(conn)
+			s.logf("CACHE", "[%d] GET %s (%d B, 0ms)", ent.status, targetURL, len(ent.body))
+			return
+		}
+	}
+
 	var bodyB64 string
 	if req.Body != nil {
 		bodyBytes, err := io.ReadAll(io.LimitReader(req.Body, s.maxBody))
@@ -236,7 +388,7 @@ func (s *Server) writeStreamResponse(conn net.Conn, req *http.Request, targetURL
 		}
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 75*time.Second)
 	defer cancel()
 
 	relayResp, err := s.client.Do(ctx, &protocol.RelayRequest{
@@ -249,7 +401,7 @@ func (s *Server) writeStreamResponse(conn net.Conn, req *http.Request, targetURL
 	})
 	if err != nil {
 		atomic.AddUint64(&s.errCount, 1)
-		log.Printf("[ERR] %s %s -> %v", req.Method, targetURL, err)
+		s.logf("ERR", "%s %s -> %v", req.Method, targetURL, err)
 		errBody := "nimbex relay error: " + err.Error()
 		resp := &http.Response{
 			StatusCode:    http.StatusBadGateway,
@@ -265,19 +417,26 @@ func (s *Server) writeStreamResponse(conn net.Conn, req *http.Request, targetURL
 		return
 	}
 
-	respBody, err := base64.StdEncoding.DecodeString(relayResp.BodyB64)
+	respBody, err := relayResp.DecodeBody()
 	if err != nil {
 		atomic.AddUint64(&s.errCount, 1)
 		return
 	}
 	atomic.AddUint64(&s.bytesIn, uint64(len(respBody)))
 
-	hdr := make(http.Header)
-	protocol.CopyResponseHeaders(hdr, relayResp.Headers)
 	status := relayResp.Status
 	if status <= 0 {
 		status = http.StatusOK
 	}
+
+	if cacheable {
+		if ttl := cacheTTLForResponse(targetURL, status, relayResp.Headers); ttl > 0 {
+			s.cache.Set(targetURL, status, relayResp.Headers, respBody, ttl)
+		}
+	}
+
+	hdr := make(http.Header)
+	protocol.CopyResponseHeaders(hdr, relayResp.Headers)
 
 	var bodyReader io.ReadCloser
 	var contentLen int64
@@ -300,7 +459,47 @@ func (s *Server) writeStreamResponse(conn net.Conn, req *http.Request, targetURL
 	}
 	_ = resp.Write(conn)
 
-	if s.verbose {
-		log.Printf("[%d] %s %s (%d B, %s)", status, req.Method, targetURL, len(respBody), time.Since(start).Round(time.Millisecond))
+	s.logf("OK", "[%d] %s %s (%d B, %s)", status, req.Method, targetURL, len(respBody), time.Since(start).Round(time.Millisecond))
+}
+
+func isWebSocketUpgrade(r *http.Request) bool {
+	return strings.EqualFold(r.Header.Get("Upgrade"), "websocket")
+}
+
+func formatHostForURL(host string) string {
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return ""
 	}
+	// Bare IPv6 address without brackets needs [addr] in URLs.
+	if strings.Count(host, ":") >= 2 && !strings.HasPrefix(host, "[") {
+		if ip := net.ParseIP(host); ip != nil {
+			return "[" + host + "]"
+		}
+	}
+	return host
+}
+
+func writeCORSHeaders(dst, reqHdr http.Header) {
+	origin := reqHdr.Get("Origin")
+	if origin != "" {
+		dst.Set("Access-Control-Allow-Origin", origin)
+		dst.Set("Access-Control-Allow-Credentials", "true")
+		dst.Set("Vary", "Origin")
+	} else {
+		dst.Set("Access-Control-Allow-Origin", "*")
+	}
+	reqMethod := reqHdr.Get("Access-Control-Request-Method")
+	if reqMethod != "" {
+		dst.Set("Access-Control-Allow-Methods", reqMethod+", GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS")
+	} else {
+		dst.Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS")
+	}
+	reqHeaders := reqHdr.Get("Access-Control-Request-Headers")
+	if reqHeaders != "" {
+		dst.Set("Access-Control-Allow-Headers", reqHeaders)
+	} else {
+		dst.Set("Access-Control-Allow-Headers", "*")
+	}
+	dst.Set("Access-Control-Max-Age", "86400")
 }

@@ -5,6 +5,7 @@ on:
     branches: [ main, master ]
   pull_request:
     branches: [ main, master ]
+  workflow_dispatch:
 
 jobs:
   test-and-build:
@@ -12,6 +13,9 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Refresh Built-in Google Edge IP / CIDR Dataset
+        run: python3 scripts/update_edges.py
 
       - name: Set up Go
         uses: actions/setup-go@v5
@@ -25,9 +29,42 @@ jobs:
       - name: Test
         run: go test -race -v ./...
 
-      - name: Verify cross-platform CLI builds
+      - name: Build Cross-Platform Binaries
         run: |
-          CGO_ENABLED=0 GOOS=linux   GOARCH=amd64 go build -trimpath -o /tmp/nimbex-linux-amd64 ./cmd/nimbex
-          CGO_ENABLED=0 GOOS=linux   GOARCH=arm64 go build -trimpath -o /tmp/nimbex-linux-arm64 ./cmd/nimbex
-          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -o /tmp/nimbex-windows-amd64.exe ./cmd/nimbex
-          CGO_ENABLED=0 GOOS=darwin  GOARCH=arm64 go build -trimpath -o /tmp/nimbex-darwin-arm64 ./cmd/nimbex
+          set -euo pipefail
+          mkdir -p dist
+          COMMIT=$(git rev-parse --short HEAD)
+          BUILD_DATE=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+          LDFLAGS="-s -w -X main.version=ci-${COMMIT} -X main.commit=${COMMIT} -X main.date=${BUILD_DATE}"
+
+          TARGETS=(
+            "linux/amd64"
+            "linux/arm64"
+            "windows/amd64"
+            "windows/arm64"
+            "darwin/amd64"
+            "darwin/arm64"
+          )
+
+          for target in "${TARGETS[@]}"; do
+            GOOS="${target%/*}"
+            GOARCH="${target#*/}"
+            EXT=""
+            if [ "$GOOS" = "windows" ]; then
+              EXT=".exe"
+            fi
+            OUT="dist/nimbex-${GOOS}-${GOARCH}${EXT}"
+            echo "Building ${OUT}..."
+            CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" \
+              go build -trimpath -ldflags="${LDFLAGS}" -o "${OUT}" ./cmd/nimbex
+          done
+
+          (cd dist && sha256sum nimbex-* > SHA256SUMS.txt)
+          ls -lh dist/
+
+      - name: Upload CI Binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: nimbex-cli-binaries
+          path: dist/
+          retention-days: 14
